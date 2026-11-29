@@ -37,6 +37,8 @@ class ClipControl:
     facecam_roi: tuple[int, int, int, int] | None = None
     gameplay_roi: tuple[int, int, int, int] | None = None
     protected_hud_roi: tuple[int, int, int, int] | None = None
+    streamer_anchor: dict | None = None
+    subject_plan: dict | None = None
     hardware: str = "eco"
     instructions: str = ""
     preferred_topics: tuple[str, ...] = ()
@@ -85,6 +87,16 @@ class ClipControl:
                 raise ValueError("Regions require integer x, y, width and height in source pixels")
         if self.layout == "facecam-gameplay" and not self.facecam_roi:
             raise ValueError("A manual streamer region is required for a fixed split layout")
+        if self.streamer_anchor is not None:
+            from .reframe import StreamerAnchor
+
+            StreamerAnchor.parse(self.streamer_anchor, source_required=True)
+            if self.layout != "shorts" or self.facecam_roi is not None or self.gameplay_roi is not None:
+                raise ValueError("Streamer anchors require automatic Shorts framing")
+        if self.subject_plan is not None and (
+                not isinstance(self.subject_plan, dict) or self.layout != "shorts"
+                or self.facecam_roi is not None or self.gameplay_roi is not None):
+            raise ValueError("Subject plans require automatic Shorts framing")
         for val in (self.source_start_ms, self.source_end_ms):
             if val is not None and (type(val) is not int or not 0 <= val <= 10**10):
                 raise ValueError("Source range must use nonnegative integer milliseconds")

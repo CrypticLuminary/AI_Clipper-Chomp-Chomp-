@@ -121,3 +121,26 @@ def test_full_source_fallback_keeps_the_temporal_frame_clock_at_a_fractional_see
     assert video["nb_frames"] == "96"
     assert float(video["start_time"]) == float(audio["start_time"]) == 0.
     assert float(video["duration"]) == float(audio["duration"]) == 1.6
+
+
+@pytest.mark.parametrize("x", [0, 206])
+def test_persistent_game_face_without_panel_does_not_veto_verified_webcam(monkeypatch, x):
+    pytest.importorskip("cv2")
+    video = {"codec_type": "video", "width": 320, "height": 180, "avg_frame_rate": "30/1"}
+    monkeypatch.setattr("chomp.reframe.probe", lambda _: {"streams": [video]})
+    host = Camera((x + 35, 86, 32, 40), (x, 60, 114, 120), .88)
+    game_face = (144, 50, 29, 34)
+    scene = np.full((180, 320, 3), 30, dtype=np.uint8)
+    scene[60:, x:x + 114] = 230
+    observations = [
+        Sample(i * 250, scene, [host], (host.face, game_face) if 4 <= i <= 8 else (host.face,))
+        for i in range(16)
+    ]
+    monkeypatch.setattr("chomp.reframe._sample", lambda *_: (observations, (320, 180)))
+    plan = plan_shorts(Path("unused.mp4"), 0, 4000, face_model=None, saliency_model=None, camera_slot="top")
+    detection = plan.detection
+    assert plan.layout == "facecam-gameplay"
+    assert detection["unscoped_competing_face_tracks"] and not detection["competing_face_tracks"]
+    assert detection["streamer_anchor"]["origin"] == "verified_panel"
+    assert detection["streamer_anchor"]["face_roi"] == host.face
+    assert detection["alternate_face_tracks"][0]["alternate_panel_samples"] == 0

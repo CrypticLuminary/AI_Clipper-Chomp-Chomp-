@@ -241,7 +241,8 @@ function clipCard(id, clip) {
   text.append(el("p", sec(clip.start_ms) + "–" + sec(clip.end_ms) + " s · " +
     sec(clip.media_duration_ms ?? clip.end_ms - clip.start_ms) + " s" +
     (clip.width && clip.height ? " · " + clip.width + "×" + clip.height : "")));
-  const label = clip.revision ? "Manual revision · review again" :
+  const label = clip.visual_disposition === "NEEDS_FRAMING" ? "Framing diagnostic · reframe the clip" :
+    clip.revision ? "Manual revision · review again" :
     clip.ranking_method === "evolution_director_verified" ? "Model-verified · human review pending" : "Local review";
   text.append(el("p", label, "method"));
   if (clip.description) text.append(el("p", clip.description.slice(0, 340)));
@@ -267,6 +268,7 @@ const canvas = by("frame-canvas");
 function editClip(id, clip) {
   state.edit = {id, clip, image:null, start:null, rects:{}};
   by("edit-start").value = clip.start_ms / 1000;
+  by("frame-time").value = clip.start_ms / 1000;
   by("edit-end").value = clip.end_ms / 1000;
   canvas.hidden = true;
   announce("", false, "edit-error");
@@ -278,10 +280,14 @@ async function loadFrame() {
   const edit = state.edit;
   by("load-frame").disabled = true;
   try {
-    const response = await fetch("/api/jobs/" + edit.id + "/clips/" + edit.clip.index + "/frame");
+    const at = input("frame-time") === "" ? edit.clip.start_ms : ms("frame-time");
+    const response = await fetch("/api/jobs/" + edit.id + "/clips/" + edit.clip.index + "/frame?at_ms=" + at);
     if (!response.ok) throw new Error("The original source frame is unavailable.");
     edit.width = Number(response.headers.get("X-Source-Width"));
     edit.height = Number(response.headers.get("X-Source-Height"));
+    edit.frameAt = Number(response.headers.get("X-Source-Time-Ms"));
+    edit.sourceId = response.headers.get("X-Source-Id");
+    edit.rects = {};
     const blob = URL.createObjectURL(await response.blob());
     try {
       const img = new Image();
@@ -311,7 +317,7 @@ function paint(current) {
     [input("region-type")]: [edit.start[0],edit.start[1],current[0]-edit.start[0],current[1]-edit.start[1]]
   } : {};
   for (const [name,bounds] of Object.entries({...edit.rects,...rect})) {
-    ctx.strokeStyle = name === "facecam_roi" ? "#d9fa73" : name === "protected_hud_roi" ? "#ffbc84" : "#a5b9ff";
+    ctx.strokeStyle = ["facecam_roi", "streamer_anchor"].includes(name) ? "#d9fa73" : name === "protected_hud_roi" ? "#ffbc84" : "#a5b9ff";
     ctx.lineWidth = 3;
     ctx.strokeRect(bounds[0]*canvas.width,bounds[1]*canvas.height,bounds[2]*canvas.width,bounds[3]*canvas.height);
   }
@@ -329,7 +335,9 @@ canvas.addEventListener("pointerup", event => {
   const [x,y] = point(event), [ox,oy] = edit.start;
   if (Math.abs(x-ox) > .02 && Math.abs(y-oy) > .02) {
     edit.rects[input("region-type")] = [Math.min(x,ox),Math.min(y,oy),Math.abs(x-ox),Math.abs(y-oy)];
-    announce(Object.keys(edit.rects).map(key => key === "facecam_roi" ? "Streamer region" : key === "protected_hud_roi" ? "Protected HUD" : "Gameplay region").join(" · ") + " selected.",
+    const labels = {streamer_anchor: "Streamer face anchor", facecam_roi: "Fixed streamer region",
+      protected_hud_roi: "Protected HUD", gameplay_roi: "Gameplay region"};
+    announce(Object.keys(edit.rects).map(key => labels[key]).join(" · ") + " selected.",
       false, "region-note");
   }
   edit.start = null;
@@ -343,7 +351,8 @@ by("edit-form").addEventListener("submit", async event => {
   try {
     const payload = {start_ms:ms("edit-start"), end_ms:ms("edit-end")};
     for (const [name, bounds] of Object.entries(edit.rects)) {
-      payload[name] = bounds.map((x,i) => Math.floor(x * (i % 2 === 0 ? edit.width : edit.height)));
+      const box = bounds.map((x,i) => Math.floor(x * (i % 2 === 0 ? edit.width : edit.height)));
+      payload[name] = name === "streamer_anchor" ? {at_ms: edit.frameAt, face_roi: box, source_id: edit.sourceId} : box;
     }
     if (payload.facecam_roi) payload.layout = "facecam-gameplay";
     else if (payload.gameplay_roi) payload.layout = "gameplay-only";

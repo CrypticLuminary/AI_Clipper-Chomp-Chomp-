@@ -120,7 +120,8 @@ def main(root, jid):
                 report = rerender(safe_path(store.root, cfg["edit_path"]), store.root / "revisions",
                     start_s=cfg["start_ms"] / 1000, end_s=cfg["end_ms"] / 1000,
                     facecam_roi=cfg.get("facecam_roi"), gameplay_roi=cfg.get("gameplay_roi"), layout_plan=None,
-                    layout=cfg.get("layout"), protected_hud_roi=cfg.get("protected_hud_roi"))
+                    layout=cfg.get("layout"), protected_hud_roi=cfg.get("protected_hud_roi"),
+                    streamer_anchor=cfg.get("streamer_anchor"))
                 store.update(jid, status="completed", stage="completed", revision_report=report["review_manifest"])
                 return 0
             if cfg["kind"] == "monitor":

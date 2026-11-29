@@ -6,6 +6,7 @@ from fractions import Fraction
 import json
 from math import hypot
 from pathlib import Path
+import re
 from statistics import median
 from typing import TYPE_CHECKING
 
@@ -22,13 +23,31 @@ if TYPE_CHECKING:
 CAMERA_FRACTION = .30
 _FACE_MODEL = Path(__file__).with_name("assets") / "face_detection_yunet_2023mar.onnx"
 _SAMPLE_FPS = 4
-_PLAN_REVISION = 13
+_PLAN_REVISION = 16
 
 
 @dataclass(frozen=True)
 class StreamerAnchor:
     at_ms: int
     face_roi: Rectangle
+    source_id: str | None = None
+
+    @classmethod
+    def parse(cls, value: dict, *, source_required: bool = False) -> StreamerAnchor:
+        if not isinstance(value, dict) or not {"at_ms", "face_roi"} <= value.keys() <= {
+            "at_ms", "face_roi", "source_id"
+        }:
+            raise ValueError("Supply a source timestamp and a streamer face box")
+        at, box, source_id = value["at_ms"], value["face_roi"], value.get("source_id")
+        if (type(at) is not int or not 0 <= at <= 10**10 or not isinstance(box, (list, tuple))
+                or len(box) != 4 or any(type(v) is not int or not 0 <= v <= 16384 for v in box)
+                or not all(box[2:])):
+            raise ValueError("Streamer anchor needs integer source milliseconds and pixel coordinates")
+        if (source_id is not None or source_required) and (
+            not isinstance(source_id, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", source_id)
+        ):
+            raise ValueError("Streamer anchor must identify the original source SHA-256")
+        return cls(at, tuple(box), source_id)
 
 
 def vision_fingerprint(face_model: Path | None, saliency_model: Path | None, *,
@@ -49,6 +68,8 @@ def cached_shorts_plan(source: Path, source_id: str, start_ms: int, end_ms: int,
                        person_model: Path | None = None, streamer_anchor: StreamerAnchor | None = None) -> FramingPlan:
     from .framing import FramingPlan
 
+    if streamer_anchor is not None and streamer_anchor.source_id not in {None, source_id}:
+        raise ValueError("Streamer anchor belongs to a different recording")
     key = artifact_key([source_id, start_ms, end_ms, camera_slot, fingerprint])
     path = cache / "framing" / f"{key}.json"
     with artifact_lock(cache / "locks" / f"{key}.lock", timeout=300):
@@ -61,6 +82,8 @@ def cached_shorts_plan(source: Path, source_id: str, start_ms: int, end_ms: int,
                            camera_slot=camera_slot, camera_motion=fingerprint["camera_motion"],
                            camera_fit=fingerprint["camera_fit"], subject_plan=subject_plan, person_model=person_model,
                            streamer_anchor=streamer_anchor)
+        if plan.detection and plan.detection.get("streamer_anchor"):
+            plan.detection["streamer_anchor"]["source_id"] = source_id
         write_json(path, asdict(plan))
         return plan
 
@@ -288,7 +311,8 @@ def _restrict_to_anchor(samples: list[Sample], tracks, anchor: StreamerAnchor,
         cameras = [camera for camera in sample.cameras
                    if face is not None and face_agreement(_map(camera.face, frame_size, game_size), face)]
         restricted.append(replace(sample, cameras=cameras, faces=(face,) if face is not None else ()))
-    return restricted, {**asdict(anchor), "sample_ms": samples[index].time_ms, "face_samples": len(selected)}
+    return restricted, {**asdict(anchor), "sample_ms": samples[index].time_ms, "face_samples": len(selected),
+                        "origin": "operator"}
 
 
 def _other_face_in_panel(groups, tracks, anchored, frame_size, game_size) -> bool:
@@ -303,6 +327,37 @@ def _other_face_in_panel(groups, tracks, anchored, frame_size, game_size) -> boo
             if count >= min(4, max(2, j - i)):
                 return True
     return False
+
+
+def _panel_face_tracks(source, samples, faces, groups, frame_size, game_size, start, end, rate):
+    """Scope competing identities to verified panels, including independent rival panes."""
+    boxes = [None] * len(samples)
+    for i, j, camera in groups:
+        if camera is not None:
+            boxes[i:j] = [_map(camera.box, frame_size, game_size)] * (j - i)
+    qualified = []
+    evidence = []
+    for track in faces:
+        inside, outside = [], []
+        for i, face in track:
+            (inside if overlap_fraction(face, boxes[i]) >= .70 else outside).append((i, face))
+        rival = []
+        if len(outside) >= 4:
+            proposals = [None] * len(samples)
+            for i, face in outside:
+                proposals[i] = next((camera for camera in samples[i].cameras
+                                     if face_agreement(face, _map(camera.face, frame_size, game_size))), None)
+            runs = [group for group in _groups(proposals, frame_size[0])
+                    if group[2] is not None and group[1] - group[0] >= 4]
+            if runs:
+                refined = _refine_panels(runs, samples, frame_size, game_size)
+                verified, _ = _verify_panels(source, runs, refined, proposals, samples, frame_size,
+                                             game_size, start, end, rate)
+                rival = [(i, face) for i, face in outside if any(
+                    a <= i < b and camera is not None for a, b, camera in verified)]
+        qualified.append(sorted(inside + rival))
+        evidence.append((track, inside, len(rival)))
+    return qualified, evidence
 
 
 def _bridge_camera_gaps(source: Path, samples: list[Sample], tracked: list[Camera | None],
@@ -576,21 +631,35 @@ def _fit(rect: Rectangle, aspect: float, center: tuple[float, float]) -> Rectang
             max(y, min(y + h - ch, round(center[1] - ch / 2))), cw, ch)
 
 
+def _needs_portrait_headroom(camera: Camera) -> bool:
+    _, y, w, h = camera.box
+    _, fy, _, fh = camera.face
+    return h > 1.2 * w and fy + .5 * fh >= y + .55 * h
+
+
 def _camera_crop(camera: Camera, aspect: float) -> tuple[Rectangle, bool]:
     x, y, w, h = camera.box
     fx, fy, fw, fh = camera.face
     center = (fx + fw * .5, fy + fh * .61)
     # Keep the panel's native composition whenever it already matches the slot.
     tx, ty, tw, th = _fit(camera.box, aspect, center)
-    safe = (max(x, fx - round(fw * .14)), max(y, fy - round(fh * .20)),
-            round(fw * 1.28), round(fh * 1.45))
-    safe = safe[0], safe[1], min(safe[2], x + w - safe[0]), min(safe[3], y + h - safe[1])
+    portrait_headroom = _needs_portrait_headroom(camera)
+    side, above, below = (.24, .52, 1.55) if portrait_headroom else (.14, .20, 1.25)
+    safe_x, safe_y = max(x, fx - round(fw * side)), max(y, fy - round(fh * above))
+    safe = (safe_x, safe_y, min(round(fw * (1 + 2 * side)), x + w - safe_x),
+            min(round(fh * (above + below)), y + h - safe_y))
     if tw >= safe[2] and th >= safe[3]:
         sx, sy, sw, sh = safe
         tx = max(x, min(x + w - tw, max(sx + sw - tw, min(sx, tx))))
         ty = max(y, min(y + h - th, max(sy + sh - th, min(sy, ty))))
     target = tx, ty, tw, th
-    return (target, False) if _intersection(target, safe) >= .96 * safe[2] * safe[3] else (camera.box, True)
+    if _intersection(target, safe) >= .96 * safe[2] * safe[3]:
+        return target, False
+    if not portrait_headroom:
+        return camera.box, True
+    sx, sy, sw, sh = safe
+    left, top = min(tx, sx), min(ty, sy)
+    return (left, top, max(tx + tw, sx + sw) - left, max(ty + th, sy + sh) - top), True
 
 
 def _visible_regions(picture: Rectangle, camera: Rectangle | None) -> list[Rectangle]:
@@ -892,7 +961,6 @@ def _plan(source, start, end, size, rate, face_model, saliency_model, camera_slo
     if len(samples) < 3:
         return fallback("There were too few decoded frames to track the scene.")
     faces = face_tracks(samples)
-    competing = streamer_anchor is None and competing_faces(faces)
     anchor_evidence = None
     if streamer_anchor is not None:
         samples, anchor_evidence = _restrict_to_anchor(samples, faces, streamer_anchor, size, frame_size, game_size)
@@ -908,11 +976,34 @@ def _plan(source, start, end, size, rate, face_model, saliency_model, camera_slo
         refined = _refine_panels(groups, samples, frame_size, game_size)
         groups, rejected = _verify_panels(source, groups, refined, track, samples, frame_size,
                                            game_size, start, end, rate)
+    raw_competing = competing_faces(faces)
+    competing = streamer_anchor is None and raw_competing
+    alternate_tracks = []
+    if streamer_anchor is None and not unstable and all(camera is not None for _, _, camera in groups):
+        qualified, evidence = _panel_face_tracks(source, samples, faces, groups, frame_size, game_size,
+                                                 start, end, rate)
+        competing = competing_faces(qualified)
+        primary = max(evidence, key=lambda item: len(item[1]), default=None)
+        if not competing and primary and len(primary[1]) >= max(4, len(samples) * .65):
+            index, face = primary[1][len(primary[1]) // 2]
+            anchor_evidence = {"at_ms": samples[index].time_ms, "sample_ms": samples[index].time_ms,
+                               "face_roi": _map(face, game_size, size), "face_samples": len(primary[1]),
+                               "origin": "verified_panel"}
+        for track, in_panel, rival in evidence:
+            if len(track) < 2 or (anchor_evidence is not None and track is primary[0]):
+                continue
+            index, face = track[len(track) // 2]
+            alternate_tracks.append({"start_ms": samples[track[0][0]].time_ms,
+                                     "last_ms": samples[track[-1][0]].time_ms, "samples": len(track),
+                                     "representative_ms": samples[index].time_ms,
+                                     "face_roi": _map(face, game_size, size),
+                                     "chosen_panel_samples": len(in_panel), "alternate_panel_samples": rival})
     mixed_panel = (streamer_anchor is not None and not unstable
                    and _other_face_in_panel(groups, faces, samples, frame_size, game_size))
     detection = {"method": "shorts", "detector": "YuNet", "samples": len(samples),
                  "camera_observations": detected_count, "rejected_panel_groups": rejected,
                  "streamer_anchor": anchor_evidence, "competing_face_tracks": competing,
+                 "unscoped_competing_face_tracks": raw_competing, "alternate_face_tracks": alternate_tracks,
                  "another_face_inside_anchored_panel": mixed_panel,
                  "camera_motion": camera_motion, "camera_fit": camera_fit}
     if detector is not None and (unstable or competing or mixed_panel or any(camera is None for _, _, camera in groups)):
@@ -972,7 +1063,8 @@ def _plan(source, start, end, size, rate, face_model, saliency_model, camera_slo
     camera_aspect = (9 / 16) * (.43 / .75 if side_inset else 1.)
     if camera_fit == "auto" and any(
         camera is not None and _camera_crop(camera, camera_aspect / CAMERA_FRACTION)[1]
-        and not _camera_crop(camera, camera_aspect / .35)[1] for _, _, camera in groups
+        and (_needs_portrait_headroom(camera) or not _camera_crop(camera, camera_aspect / .35)[1])
+        for _, _, camera in groups
     ):
         camera_fraction = .35
     if bridge:

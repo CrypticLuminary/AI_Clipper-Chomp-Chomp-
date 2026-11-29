@@ -64,6 +64,7 @@ def command(group, argv):
             p.add_argument("--start-ms", type=int, required=True)
             p.add_argument("--end-ms", type=int, required=True)
             p.add_argument("--layout")
+            p.add_argument("--streamer-anchor", type=int, nargs=5, metavar=("MS", "X", "Y", "W", "H"))
             for which in ("facecam-roi", "gameplay-roi", "protected-hud-roi"):
                 p.add_argument("--" + which, type=int, nargs=4, metavar=("X", "Y", "W", "H"))
         if action == "feedback":
@@ -94,9 +95,11 @@ def command(group, argv):
         elif args.action == "retry":
             job = manager.retry(args.job_id)
         elif args.action == "revise":
+            anchor = ({"at_ms": args.streamer_anchor[0], "face_roi": args.streamer_anchor[1:]}
+                      if args.streamer_anchor else None)
             job = manager.revise(args.job_id, args.clip, start_ms=args.start_ms, end_ms=args.end_ms,
                                  layout=args.layout, facecam_roi=args.facecam_roi, gameplay_roi=args.gameplay_roi,
-                                 protected_hud_roi=args.protected_hud_roi)
+                                 protected_hud_roi=args.protected_hud_roi, streamer_anchor=anchor)
         elif args.action == "validate":
             response = ClipControl.parse(read(args.requirements)).public()
         elif args.action == "preset-list":
