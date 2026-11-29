@@ -22,7 +22,8 @@ from .evolution import EvolutionConfig, run_evolution
 from .framing import facecam_fingerprint, plan_framing
 from .media import RENDER_VERSION, check_audio_track, probe, scan_audio
 from .ranking import duplicate, heuristic_rank, quality, select
-from .reframe import cached_shorts_plan, vision_fingerprint
+from .reframe import StreamerAnchor, cached_shorts_plan, oriented_size, vision_fingerprint
+from .subject_lock import TRACK_REVISION, parse_subject_plan, subject_for_interval
 from .signals import audio_observations, chat_observations, final_evidence, nearby_text, read_chat, read_transcript, transcript_observations
 from .speakers import attribute_segments, candidate_speaker_context, read_speaker_turns, speaker_inventory
 
@@ -111,6 +112,17 @@ def process(
         requirements.source_range(duration_ms)
     check_audio_track(meta, audio_stream)
     source_id = source_identity(media)
+    anchor = StreamerAnchor.parse(requirements.streamer_anchor) if requirements and requirements.streamer_anchor else None
+    if anchor and (anchor.source_id != source_id or anchor.at_ms >= duration_ms):
+        raise ValueError("Streamer anchor does not match this recording or source timestamp")
+    subject_plan = None
+    if requirements and requirements.subject_plan:
+        video = next((stream for stream in meta["streams"] if stream["codec_type"] == "video"), None)
+        if video is None or layout_plan is not None:
+            raise ValueError("Subject planning requires automatic Shorts video framing")
+        subject_plan = parse_subject_plan(requirements.subject_plan, source_id, 0, duration_ms, oriented_size(video))
+        if anchor and not subject_plan.source_has_overlay:
+            raise ValueError("A streamer anchor needs a source with an overlay")
     if source_link is not None and source_link.get("media_id", source_id) != source_id:
         raise ValueError("The attached recording changed since acquisition")
     source_stat = media.stat() if evolution is not None or source_link is not None else None
@@ -156,7 +168,9 @@ def process(
         config["evolution_provider"] = evolution_provider.fingerprint if evolution_provider and limit else None
     if layout == "shorts" and facecam_roi is None and layout_plan is None:
         config["vision"] = vision_fingerprint(facecam_model, saliency_model, camera_motion=camera_motion,
-                                              camera_fit=camera_fit, person_model=person_model)
+                                              camera_fit=camera_fit, person_model=person_model, streamer_anchor=anchor)
+        if subject_plan is not None:
+            config["vision"]["subject_revision"] = TRACK_REVISION
     elif layout == "auto-facecam" and facecam_roi is None and layout_plan is None:
         config["facecam_detector"] = facecam_fingerprint(facecam_model)
     job_id = artifact_key(config)[:24]
@@ -369,10 +383,18 @@ def process(
                             title = (record["judgment"] or {}).get("title")
                             start_ms, end_ms = candidate.start_ms, candidate.end_ms
                             if "vision" in config:
+                                clip_anchor = anchor if anchor and start_ms <= anchor.at_ms < end_ms else None
+                                clip_subject = subject_for_interval(subject_plan, start_ms, end_ms)
+                                fingerprint = {**config["vision"]}
+                                if clip_anchor is None:
+                                    fingerprint["streamer_anchor"] = None
+                                if clip_subject is not None:
+                                    fingerprint["subject"] = asdict(clip_subject)
                                 framing = cached_shorts_plan(media, source_id, start_ms, end_ms, cache,
                                                              face_model=facecam_model, saliency_model=saliency_model,
-                                                             camera_slot=camera_slot, fingerprint=config["vision"],
-                                                             person_model=person_model)
+                                                             camera_slot=camera_slot, streamer_anchor=clip_anchor,
+                                                             fingerprint=fingerprint, person_model=person_model,
+                                                             subject_plan=clip_subject)
                             elif overrides is None and layout == "shorts":
                                 framing = plan_framing(media, start_ms, end_ms, layout, facecam_roi, facecam_model,
                                                        camera_slot=camera_slot)
@@ -458,7 +480,10 @@ def process(
                     }
                     if requirements:
                         manifest["requirements"] = requirements.public()
-                        manifest["count_result"] = requirements.export_summary(len(assets), (r["decision"] for _, r in records))
+                        diagnostics_count = sum(clip.get("visual_disposition") == "NEEDS_FRAMING" for clip in assets)
+                        manifest["count_result"] = requirements.export_summary(
+                            len(assets) - diagnostics_count, (r["decision"] for _, r in records))
+                        manifest["count_result"]["framing_diagnostics"] = diagnostics_count
                     review_page(work / "review.html", assets, "Chomp-Chomp clip review")
                     if evolution_report is not None:
                         manifest.update(engine="evolution", evolution_evidence=str(job_dir / "evolution_evidence.json"),

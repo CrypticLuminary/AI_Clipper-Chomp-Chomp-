@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from ..artifacts import artifact_lock, staged_file, write_json
 from ..clipcontrol import ClipControl, PRESETS
+from ..reframe import StreamerAnchor
 from ..streambridge.source import BridgeError, resolve
 
 ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -189,6 +190,7 @@ class Store:
                 "reason": item.get("rationale"), "ranking_method": item.get("ranking_method"),
                 "warnings": row.get("warnings", []), "layout": row.get("layout"), "width": row.get("width"),
                 "height": row.get("height"), "has_video": bool(row.get("preview")),
+                "visual_disposition": row.get("visual_disposition"),
                 "revision": latest["id"] if latest else None,
                 "feedback": current_feedback, "encoder": row.get("encoder")})
         return {"clips": output, "count_result": manifest.get("count_result"), "source_duration_ms": manifest.get("duration_ms"),
@@ -294,7 +296,8 @@ class Manager:
                   "timeout": timeout, "kind": kind, "needs_secret_url": bool(secrets)}
         return self._enqueue(config, secrets)
 
-    def revise(self, parent, clip_index, *, start_ms, end_ms, facecam_roi=None, gameplay_roi=None, protected_hud_roi=None, layout=None):
+    def revise(self, parent, clip_index, *, start_ms, end_ms, facecam_roi=None, gameplay_roi=None,
+               protected_hud_roi=None, layout=None, streamer_anchor=None):
         if type(start_ms) is not int or type(end_ms) is not int:
             raise ValueError("Boundary adjustments use integer milliseconds")
         clip = self.store.clip(parent, clip_index)
@@ -312,10 +315,15 @@ class Manager:
         if any((facecam_roi, gameplay_roi, protected_hud_roi, layout)):
             ClipControl(layout=layout or "shorts", facecam_roi=facecam_roi, gameplay_roi=gameplay_roi,
                         protected_hud_roi=protected_hud_roi)
+        if streamer_anchor is not None:
+            anchor = StreamerAnchor.parse(streamer_anchor)
+            if (anchor.source_id not in {None, plan["source_id"]} or not start_ms <= anchor.at_ms < end_ms
+                    or layout not in {None, "shorts"} or facecam_roi or gameplay_roi):
+                raise ValueError("Mark one streamer face inside the revised automatic Shorts interval")
         return self._enqueue({"kind": "revision", "parent": parent, "clip_index": clip_index,
                               "edit_path": str(edit_path), "start_ms": start_ms, "end_ms": end_ms,
                               "facecam_roi": facecam_roi, "gameplay_roi": gameplay_roi, "protected_hud_roi": protected_hud_roi, "layout": layout,
-                              "timeout": 900}, {})
+                              "streamer_anchor": streamer_anchor, "timeout": 900}, {})
 
     def _enqueue(self, config, secrets, retry_of=None):
         with self.lock:

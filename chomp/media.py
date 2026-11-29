@@ -20,7 +20,7 @@ from .sound import SoundCue, cues_in_range
 
 SAMPLE_RATE = 2000
 SOURCE_CLOCK_AUDIO_FILTER = "aresample=async=1:first_pts=0"
-RENDER_VERSION = 8
+RENDER_VERSION = 9
 LAYOUTS = {"facecam-gameplay", "gameplay-only", "fit", "letterbox"}
 Rectangle = tuple[int, int, int, int]
 
@@ -494,7 +494,10 @@ def render_preview(
                 shutil.copyfile(captions_path, scratch / "captions.srt")
                 alignment = {"lower": 2, "middle": 5, "upper": 8}[caption_position]
                 if shorts:
-                    if caption_position == "lower" and any(s.camera_slot == "bottom" for s in segments):
+                    bottom_camera = (any(slot["id"] == "camera" and slot["rect"][1] > 0
+                                         for shot in shot_plan["shots"] for slot in shot["slots"])
+                                     if shot_plan else any(s.camera_slot == "bottom" for s in segments))
+                    if caption_position == "lower" and bottom_camera:
                         alignment = 5
                     style = (f"FontName=Arial,Bold=-1,FontSize=11,Alignment={alignment},"
                              "MarginV=58,MarginL=23,MarginR=29,Outline=1.6,Shadow=.5")
@@ -582,7 +585,7 @@ def render_preview(
                 raise RuntimeError(f"Rendered {outvideo['nb_frames']} frames; ShotPlan needs {expected_frames}")
             if outvideo.get("pix_fmt") != "yuv420p" or outvideo.get("sample_aspect_ratio") != "1:1":
                 raise RuntimeError("Rendered video did not preserve the ShotPlan pixel format and aspect ratio")
-            shot_report = {**compiled_shots.report, "output_media": {
+            shot_report = {**compiled_shots.report, "video_filtergraph": graph, "output_media": {
                 "duration_ms": rendered["duration_ms"], "target_frame_count": expected_frames,
                 "video": {k: outvideo.get(k) for k in ("codec_name", "width", "height", "pix_fmt",
                                                         "sample_aspect_ratio", "avg_frame_rate",

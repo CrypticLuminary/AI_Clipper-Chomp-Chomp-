@@ -18,7 +18,7 @@ from .models import checked_span
 from .reframe import StreamerAnchor, cached_shorts_plan, oriented_size, vision_fingerprint
 from .signals import read_transcript
 from .sound import read_sound_cues
-from .subject_lock import TRACK_REVISION, read_subject_plan
+from .subject_lock import TRACK_REVISION, parse_subject_plan, read_subject_plan, subject_for_interval
 
 
 def render_manual_preview(
@@ -60,16 +60,26 @@ def render_manual_preview(
     if layout_plan is not None and layout_segments_override is not None:
         raise ValueError("Supply one layout plan")
     overrides = read_layout_plan(layout_plan) if layout_plan is not None else layout_segments_override
+    if streamer_anchor is None and requirements and requirements.streamer_anchor and overrides is None:
+        requested_anchor = StreamerAnchor.parse(requirements.streamer_anchor)
+        if start_ms <= requested_anchor.at_ms < end_ms:
+            streamer_anchor = requested_anchor
     if streamer_anchor is not None and (layout != "shorts" or facecam_roi or gameplay_roi or overrides is not None):
         raise ValueError("A streamer anchor requires automatic Shorts framing")
     subject_plan = None
-    if subject_plan_path is not None:
+    subject_payload = requirements.subject_plan if requirements and overrides is None else None
+    if subject_plan_path is not None or subject_payload is not None:
         if layout != "shorts" or facecam_roi is not None or gameplay_roi is not None or overrides is not None:
             raise ValueError("SubjectLock requires automatic Shorts framing")
         video = next((stream for stream in meta["streams"] if stream["codec_type"] == "video"), None)
         if video is None:
             raise ValueError("SubjectLock requires a video stream")
-        subject_plan = read_subject_plan(subject_plan_path, source_id, start_ms, end_ms, oriented_size(video))
+        size = oriented_size(video)
+        if subject_plan_path is not None:
+            subject_plan = read_subject_plan(subject_plan_path, source_id, start_ms, end_ms, size)
+        else:
+            subject_plan = subject_for_interval(
+                parse_subject_plan(subject_payload, source_id, 0, duration_ms, size), start_ms, end_ms)
     mix = read_sound_cues(sound_cues_path, saved_sound_cues, duration_ms)
     transcriber = LocalTranscriber(asr_model, asr_device, asr_language) if transcribe else None
     config = {
@@ -165,6 +175,7 @@ def rerender(
     layout_plan: Path | None = None, captions_override: Path | None = None,
     title: str | None = None, burn_hook: bool | None = None,
     sound_cues_path: Path | None = None, facecam_roi=None, gameplay_roi=None, layout: str | None = None, protected_hud_roi=None,
+    streamer_anchor: dict | None = None,
 ) -> dict:
     plan = json.loads(edit_path.read_text(encoding="utf-8-sig"))
     if not isinstance(plan, dict) or plan.get("schema_version") != SCHEMA:
@@ -177,7 +188,9 @@ def rerender(
         raise ValueError("Manual preview bounds must be finite")
     same_bounds = (round(start * 1000) == plan["source_start_ms"]
                    and round(end * 1000) == plan["source_end_ms"])
-    if plan.get("subject_tracking") and not same_bounds and layout_plan is None:
+    requirements = ClipControl.parse(plan["requirements"]) if plan.get("requirements") else None
+    if plan.get("subject_tracking") and not same_bounds and layout_plan is None and not (
+            requirements and requirements.subject_plan):
         raise ValueError("Run SubjectLock on the new source range or supply a manual layout for revised bounds")
     transcript = Path(plan["transcript_path"]) if plan.get("transcript_path") else None
     if captions_override is None and plan["caption_timing"] == "editor_supplied":
@@ -191,23 +204,39 @@ def rerender(
             raise ValueError("Source transcript changed. Supply corrected clip-local captions.")
         transcript = None
     segments = plan["segments"]
+    detection = plan.get("facecam_detection") or {}
     if layout_plan is None and isinstance(segments, list) and len(segments) == 1 and not segments[0].get("gameplay_path"):
         segments = [{**segments[0], "start_ms": round(start * 1000), "end_ms": round(end * 1000)}]
-    if not same_bounds and len(segments) > 1 and layout_plan is None and not layout:
+    automatic_shorts = plan.get("shorts_style") and detection.get("method") in {"shorts", "shorts_fallback"}
+    if (not same_bounds and (automatic_shorts or len(segments) > 1 or segments[0].get("gameplay_path"))
+            and layout_plan is None and not layout and not (facecam_roi or gameplay_roi)):
         # Existing temporal geometry belongs to the old cut. Re-plan on the revised span.
         layout = "shorts" if plan.get("shorts_style") else "auto"
+    anchor = None
+    if streamer_anchor is not None:
+        if layout not in {None, "shorts"} or layout_plan or facecam_roi or gameplay_roi:
+            raise ValueError("A streamer anchor cannot be combined with a fixed layout")
+        anchor = StreamerAnchor.parse({"source_id": plan["source_id"], **streamer_anchor})
+        layout = "shorts"
+    elif layout == "shorts" and automatic_shorts and not (requirements and requirements.streamer_anchor):
+        prior = detection.get("streamer_anchor") or {}
+        if prior.get("origin") == "operator" and round(start * 1000) <= prior["at_ms"] < round(end * 1000):
+            anchor = StreamerAnchor.parse({"source_id": plan["source_id"], "at_ms": prior["at_ms"],
+                                           "face_roi": prior["face_roi"]})
     saved_framing = None
     if layout_plan is None and same_bounds and not (layout or facecam_roi or gameplay_roi):
         roi = plan.get("facecam_roi_px")
         saved_framing = FramingPlan(plan["layout"], tuple(roi) if roi else None,
                                     plan.get("facecam_detection"), warnings=tuple(plan.get("framing_warnings", ())),
                                     subject_tracking=plan.get("subject_tracking"))
-    requirements = ClipControl.parse(plan["requirements"]) if plan.get("requirements") else None
-    if requirements and (facecam_roi or gameplay_roi or protected_hud_roi or layout in {"fit", "facecam-gameplay", "gameplay-only", "shorts"}):
+    if requirements and (facecam_roi or gameplay_roi or protected_hud_roi or layout):
+        automatic = layout in {None, "shorts"} and not (facecam_roi or gameplay_roi)
         requirements = replace(requirements, layout=layout or requirements.layout,
-                               facecam_roi=facecam_roi or requirements.facecam_roi,
-                               gameplay_roi=gameplay_roi or requirements.gameplay_roi,
-                               protected_hud_roi=protected_hud_roi or requirements.protected_hud_roi)
+                               facecam_roi=None if anchor else facecam_roi or requirements.facecam_roi,
+                               gameplay_roi=None if anchor else gameplay_roi or requirements.gameplay_roi,
+                               protected_hud_roi=protected_hud_roi or requirements.protected_hud_roi,
+                               streamer_anchor=asdict(anchor) if anchor else requirements.streamer_anchor if automatic else None,
+                               subject_plan=requirements.subject_plan if automatic else None)
     return render_manual_preview(
         Path(plan["source"]), output_root, rights_ref=plan["rights_ref"], start_s=start, end_s=end,
         expected_source_id=plan["source_id"], transcript_path=transcript, audio_stream=plan["audio_stream"],
@@ -217,6 +246,7 @@ def rerender(
             layout or facecam_roi or gameplay_roi) else None,
         layout=layout or ("shorts" if plan.get("shorts_style") else "auto"),
         facecam_roi=facecam_roi, gameplay_roi=gameplay_roi,
+        streamer_anchor=anchor,
         title=title if title is not None else plan.get("title"),
         title_source="editor" if title is not None else plan.get("title_source"),
         burn_hook=plan.get("burn_hook", False) if burn_hook is None else burn_hook,

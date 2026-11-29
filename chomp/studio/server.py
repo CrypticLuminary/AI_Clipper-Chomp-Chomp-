@@ -10,7 +10,7 @@ import re
 import secrets
 from shutil import disk_usage
 from threading import BoundedSemaphore
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from zipfile import ZIP_STORED, ZipFile
 
 from ..artifacts import artifact_key, artifact_lock, staged_file
@@ -191,9 +191,20 @@ class StudioHandler(BaseHTTPRequestHandler):
             source = Path(spec["source"])
             video = next(s for s in probe(source)["streams"] if s["codec_type"] == "video")
             w, h = oriented_size(video)
-            pixels, at, _, _ = extract_frame(source, spec["source_start_ms"])
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            requested = spec["source_start_ms"]
+            if "at_ms" in query:
+                values = query["at_ms"]
+                if len(values) != 1 or not re.fullmatch(r"[0-9]{1,11}", values[0]):
+                    raise ValueError("Frame time must be integer source milliseconds")
+                offset = store.clip(job, index, latest=False).get("window_start_ms", 0)
+                requested = int(values[0]) - offset
+                if not 0 <= requested < spec["source_duration_ms"]:
+                    raise ValueError("Frame time is outside the source")
+            pixels, at, _, _ = extract_frame(source, requested)
             return self.response(pixels, kind="image/png", headers={"X-Source-Width": w, "X-Source-Height": h,
-                                                                  "X-Source-Time-Ms": at})
+                                                                  "X-Source-Time-Ms": at,
+                                                                  "X-Source-Id": spec["source_id"]})
         raise FileNotFoundError("Endpoint not found")
 
     @staticmethod

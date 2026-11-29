@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 from math import hypot
 from pathlib import Path
@@ -72,7 +72,10 @@ def _valid_box(value, size):
 
 
 def read_subject_plan(path: Path, source_id: str, start: int, end: int, size: tuple[int, int]) -> SubjectPlan:
-    row = json.loads(path.read_text(encoding="utf-8-sig"))
+    return parse_subject_plan(json.loads(path.read_text(encoding="utf-8-sig")), source_id, start, end, size)
+
+
+def parse_subject_plan(row: dict, source_id: str, start: int, end: int, size: tuple[int, int]) -> SubjectPlan:
     if (not _fields(row, ("schema_version", "source_id", "subject_id", "seeds"),
                     ("protected_regions", "source_has_overlay"))
             or row["schema_version"] != SEED_SCHEMA or row["source_id"] != source_id):
@@ -80,7 +83,7 @@ def read_subject_plan(path: Path, source_id: str, start: int, end: int, size: tu
     subject_id = row["subject_id"]
     overlays = row.get("source_has_overlay", True)
     if (not isinstance(subject_id, str) or not subject_id.strip() or len(subject_id) > 128
-            or type(overlays) is not bool or not isinstance(row["seeds"], list) or not row["seeds"]):
+            or type(overlays) is not bool or not isinstance(row["seeds"], list) or not 1 <= len(row["seeds"]) <= 128):
         raise ValueError("Supply a subject ID, one or more seeds and a boolean source_has_overlay")
     seeds = []
     for item in row["seeds"]:
@@ -105,8 +108,8 @@ def read_subject_plan(path: Path, source_id: str, start: int, end: int, size: tu
         seeds.append(Seed(item["at_ms"], box, origin))
     regions = []
     items = row.get("protected_regions", [])
-    if not isinstance(items, list):
-        raise ValueError("Protected regions must be an array")
+    if not isinstance(items, list) or len(items) > 256:
+        raise ValueError("Supply up to 256 timed protected regions")
     for item in items:
         if not _fields(item, ("id", "box"), ("start_ms", "end_ms")):
             raise ValueError("Protected regions need an ID and source box")
@@ -116,6 +119,17 @@ def read_subject_plan(path: Path, source_id: str, start: int, end: int, size: tu
             raise ValueError("Protected regions need unique IDs and a range inside the clip")
         regions.append(ProtectedRegion(name, a, b, _valid_box(item["box"], size)))
     return SubjectPlan(source_id, subject_id, tuple(seeds), tuple(regions), overlays)
+
+
+def subject_for_interval(plan: SubjectPlan | None, start: int, end: int) -> SubjectPlan | None:
+    if plan is None:
+        return None
+    seeds = tuple(seed for seed in plan.seeds if start <= seed.at_ms < end)
+    if not seeds:
+        return None
+    protected = tuple(replace(item, start_ms=max(start, item.start_ms), end_ms=min(end, item.end_ms))
+                      for item in plan.protected_regions if item.start_ms < end and start < item.end_ms)
+    return replace(plan, seeds=seeds, protected_regions=protected)
 
 
 def overlap_fraction(box: Rectangle, region: Rectangle | None) -> float:

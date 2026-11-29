@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from html import escape
+from importlib.util import find_spec
 import json
 import math
 from pathlib import Path
@@ -15,13 +16,44 @@ from .clipcontrol import ClipControl
 from .captions import CaptionResult, build_captions
 from .editorial import quote_title, validate_title
 from .framing import FramingPlan
-from .media import LayoutSegment, crop_position, exported_audio_level, exported_loudness, probe, render_preview
+from .media import LayoutSegment, crop_position, exported_audio_level, exported_loudness, probe, render_preview, validate_roi
 from .models import TranscriptSegment, checked_span
 from .sound import SoundCue, cues_in_range
 
 SCHEMA = "0.5"
 PROFILES = {"preview": (540, 960), "final": (1080, 1920)}
 _SRT_TIME = re.compile(r"(\d{2,}):([0-5]\d):([0-5]\d),(\d{3})")
+
+
+def _protect_hud(segment, hud, size, containers):
+    if segment.layout == "letterbox" or segment.gameplay_roi is None:
+        return segment
+    hx, hy, hw, hh = hud
+    x, y, w, h = segment.gameplay_roi
+    positions = [(px, py) for _, px, py in segment.gameplay_path] or [(x, y)]
+    left, top = min(px for px, _ in positions), min(py for _, py in positions)
+    right, bottom = max(px for px, _ in positions) + w, max(py for _, py in positions) + h
+    width = min(size[0], max(right, hx + hw) - min(left, hx))
+    height = min(size[1], max(bottom, hy + hh) - min(top, hy))
+    if all(px <= hx and py <= hy and hx + hw <= px + w and hy + hh <= py + h for px, py in positions):
+        width, height = w, h
+
+    def adjusted(px, py):
+        return (max(0, hx + hw - width, min(px, hx, size[0] - width)),
+                max(0, hy + hh - height, min(py, hy, size[1] - height)))
+
+    path = tuple((at, *adjusted(px, py)) for at, px, py in segment.gameplay_path)
+    x, y = adjusted(x, y)
+    adjusted_positions = [point[1:] for point in path] or [(x, y)]
+    overlays = [row["source_box"] for row in containers
+                if row["start_ms"] < segment.end_ms and segment.start_ms < row["end_ms"]]
+    for ox, oy, ow, oh in overlays:
+        if (min(px for px, _ in adjusted_positions) < ox + ow
+                and max(px for px, _ in adjusted_positions) + width > ox
+                and min(py for _, py in adjusted_positions) < oy + oh
+                and max(py for _, py in adjusted_positions) + height > oy):
+            return LayoutSegment(segment.start_ms, segment.end_ms, "letterbox")
+    return replace(segment, gameplay_roi=(x, y, width, height), gameplay_path=path, preserve_gameplay=True)
 
 
 def layout_segments(data: object, start_ms: int, end_ms: int) -> tuple[LayoutSegment, ...]:
@@ -125,21 +157,24 @@ def create_clip(
             segments = tuple(replace(s, gameplay_roi=gameplay_roi, gameplay_path=(), preserve_gameplay=True)
                              if s.layout != "letterbox" else s for s in segments)
     if requirements and requirements.protected_hud_roi:
-        hx, hy, hw, hh = requirements.protected_hud_roi
-        protected = []
-        for segment in segments:
-            game = segment.gameplay_roi
-            if game:
-                x, y, w, h = game
-                left, top = min(x, hx), min(y, hy)
-                game = (left, top, max(x + w, hx + hw) - left, max(y + h, hy + hh) - top)
-            protected.append(replace(segment, gameplay_roi=game, gameplay_path=(),
-                                     preserve_gameplay=True, camera_slot="top"))
-        segments = tuple(protected)
-        warnings.append("Protected source region kept in the gameplay view. Check HUD readability.")
+        from .reframe import oriented_size
+
+        video = next(s for s in probe(source)["streams"] if s["codec_type"] == "video")
+        size = oriented_size(video)
+        hud = validate_roi(requirements.protected_hud_roi, *size, "Protected HUD")
+        containers = (framing.detection or {}).get("camera_containers", ())
+        was_split = any(s.facecam_roi for s in segments)
+        segments = tuple(_protect_hud(s, hud, size, containers) for s in segments)
+        if was_split and any(s.layout == "letterbox" for s in segments):
+            warnings.append("Review the source fit where the protected HUD conflicts with the webcam crop.")
+        else:
+            warnings.append("Review the protected HUD for readability.")
+        layout = "temporal" if len(segments) > 1 else segments[0].layout
+        use_roi = segments[0].facecam_roi if len(segments) == 1 else None
     has_gameplay_crop = any(s.gameplay_roi is not None for s in segments)
     if has_gameplay_crop:
         warnings.append("Confirm the selected gameplay region retains essential action and HUD elements")
+    framing_warnings = list(dict.fromkeys(warnings))
 
     if title is None and shorts_style:
         title = quote_title(transcript, start_ms, end_ms)
@@ -167,7 +202,7 @@ def create_clip(
         "rights_ref": rights_ref, "layout": layout, "facecam_roi_px": use_roi,
         "gameplay_roi_px": segments[0].gameplay_roi if len(segments) == 1 else None,
         "segments": [asdict(segment) for segment in segments],
-        "framing_warnings": list(framing.warnings),
+        "framing_warnings": framing_warnings,
         "audio_stream": audio_stream, "audio_profile": audio_profile, "caption_position": caption_position,
         "caption_timing": captions.timing, "transcript_path": str(transcript_path) if transcript_path else None,
         "captions_path": str(published / srt_name) if srt else None,
@@ -187,7 +222,8 @@ def create_clip(
         plan["subject_tracking"] = framing.subject_tracking
     if sound_cues:
         plan["sound_cues"] = [asdict(cue) for cue in sound_cues]
-    write_json(work / edit_name, plan)
+    disposition = "NEEDS_FRAMING" if shorts_style and any(s.layout == "letterbox" for s in segments) else "NEEDS_REVIEW"
+    plan["visual_disposition"] = disposition
 
     mean = None
     loudness = None
@@ -197,11 +233,26 @@ def create_clip(
     audio_warning = False
     if render:
         mp4 = work / mp4_name
+        shot_plan = shot_evidence = None
+        if (shorts_style and disposition != "NEEDS_FRAMING" and not burn_hook and not sound_cues
+                and audio_profile == "original" and (not requirements or requirements.hardware != "gpu")
+                and find_spec("jsonschema") is not None):
+            from .shotcomposer.framing_adapter import framing_shots
+
+            shot_plan, shot_evidence, compilation = framing_shots(
+                source, source_id, rights_ref, segments, width, height, audio_stream)
+            if shot_plan is not None:
+                plan["shot_plan"], plan["shot_evidence"] = shot_plan, shot_evidence
+            else:
+                plan["shot_adapter_result"] = compilation
         rendered = render_preview(source, mp4, start_ms, end_ms, width, height,
-                       captions_path=srt, audio_stream=audio_stream, segments=segments,
+                       captions_path=srt, audio_stream=audio_stream,
+                       **({"shot_plan": shot_plan, "shot_evidence": shot_evidence} if shot_plan else {"segments": segments}),
                        caption_position=caption_position, audio_profile=audio_profile, shorts=shorts_style,
                        hook=title if burn_hook else None, sound_cues=sound_cues,
                        **({"prefer_nvenc": True} if requirements and requirements.hardware == "gpu" else {}))
+        if shot_plan is not None:
+            plan["shot_render_report"] = rendered
         if requirements and requirements.hardware == "gpu":
             encoder = (rendered or {}).get("encoder", "libx264")
             if encoder != "h264_nvenc":
@@ -221,6 +272,7 @@ def create_clip(
         if loudness["true_peak_dbtp"] is not None and loudness["true_peak_dbtp"] > -.2:
             warnings.append("Export audio true peak is near or above clipping")
         preview_hash = digest_file(mp4)
+    write_json(work / edit_name, plan)
 
     return {
         "preview": str(published / mp4_name) if render else None,
@@ -229,6 +281,8 @@ def create_clip(
         **({"media_duration_ms": measured_duration, "width": width, "height": height, "encoder": encoder} if requirements else {}),
         "caption_cues": captions.count, "caption_timing": captions.timing, "audio_mean_dbfs": mean,
         "audio_warning": audio_warning, "loudness": loudness, "review_status": "pending",
+        "visual_disposition": disposition,
+        "visual_renderer": "shotcomposer" if render and plan.get("shot_plan") else "layout_segments" if render else None,
         "layout_review_required": bool(framing.warnings or layout_override or has_gameplay_crop),
         "publish_status": "disabled", "rights_ref": rights_ref, "warnings": list(dict.fromkeys(warnings)),
         "artifact_sha256": {"preview": preview_hash, "edit_spec": digest_file(work / edit_name),
@@ -286,6 +340,8 @@ def approve(review: Path, destination: Path, *, reviewer: str, clip_index: int,
     if not 1 <= clip_index <= len(rows) <= 3:
         raise ValueError("Choose an existing review clip between 1 and 3")
     clip = rows[clip_index - 1]
+    if clip.get("visual_disposition") == "NEEDS_FRAMING":
+        raise ValueError("Reframe the diagnostic clip before approval")
     if clip.get("publish_status") != "disabled" or not clip.get("rights_ref", "").strip():
         raise ValueError("Clip is missing review or rights metadata")
     hashes = clip.get("artifact_sha256", {})

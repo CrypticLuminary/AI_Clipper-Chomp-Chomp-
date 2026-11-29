@@ -157,6 +157,8 @@ def validate(plan: dict, evidence: dict) -> Feasibility:
             raise ValueError("Source-bounds evidence cannot identify a person or a cropped subject")
         if row["basis"] in {"human_interval", "decoded_interval"} and not (row["reviewer"] and row["reviewer"].strip()):
             raise ValueError("Reviewed interval evidence requires a named verifier and reference")
+        if row["basis"] == "framing_geometry" and row["role"] not in {"gameplay_viewport", "streamer_container"}:
+            raise ValueError("Framing geometry can describe only a camera or gameplay viewport")
     cuts = evidence["scene_cuts_ms"]
     if cuts != sorted(set(cuts)) or any(not 0 < t < source["duration_ms"] for t in cuts):
         raise ValueError("Scene cuts must be sorted unique source timestamps")
@@ -336,11 +338,13 @@ def validate(plan: dict, evidence: dict) -> Feasibility:
                     problem("overlay_crosses_subject_motion", sid, target_id)
             if shot["layout"] == "full_source" and (region["basis"] != "source_bounds" or slot["fit"] != "contain" or path or zooms):
                 problem("full_source_must_preserve_frame", sid, "Full-source layout must contain the complete source with no crop motion or zoom")
-        needed = {"streamer_gameplay_split": {"streamer_container", "primary_action"},
+        needed = {"streamer_gameplay_split": {"streamer_container"},
                   "streamer_evidence": {"streamer_container", "screen_evidence"},
-                  "streamer_full": {"streamer_container"}, "gameplay_full": {"primary_action"},
+                  "streamer_full": {"streamer_container"},
                   "object_focus": {"object"}, "irl_full": {"person"}, "full_source": {"source"}}
-        if not needed.get(shot["layout"], set()) <= roles:
+        if (not needed.get(shot["layout"], set()) <= roles
+                or shot["layout"] in {"streamer_gameplay_split", "gameplay_full"}
+                and not roles & {"primary_action", "gameplay_viewport"}):
             problem("layout_role_mismatch", sid, shot["layout"])
         if shot["layout"] in {"dual_people", "stack_people"} and len(people) < 2:
             problem("two_people_not_verified", sid, "Two distinct, interval-verified people are required")

@@ -118,6 +118,7 @@
             "enum": [
               "streamer_container",
               "primary_action",
+              "gameplay_viewport",
               "screen_evidence",
               "person",
               "object",
@@ -187,7 +188,8 @@
               "source_bounds",
               "sample",
               "human_interval",
-            "decoded_interval",
+              "decoded_interval",
+              "framing_geometry",
               "fx02_samples"
             ]
           },
