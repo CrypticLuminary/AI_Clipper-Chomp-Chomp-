@@ -108,7 +108,7 @@ def resolve(value: str | Path, *, kind: str = "source") -> Source:
         if not YT_ID.fullmatch(video):
             raise _bad_url()
         return Source("youtube", video, "video", f"https://www.youtube.com/watch?v={video}",
-                      media_methods=("creator_file", "creator_https", "creator_live_feed"),
+                      media_methods=("creator_file", "creator_https", "creator_live_feed", "youtube_download"),
                       restrictions=("Official player playback is separate from editing media.",))
     if host in TW_HOSTS:
         if host == "clips.twitch.tv" and len(parts) == 1 and CLIP_ID.fullmatch(parts[0]) and parts[0] != "embed":

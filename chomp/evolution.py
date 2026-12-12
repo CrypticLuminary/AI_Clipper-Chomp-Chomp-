@@ -346,7 +346,8 @@ def run_evolution(config: EvolutionConfig, *, source: Path, source_id: str, dura
         if row["decision"] != "eligible":
             continue
         core = set(row["proposal"]["core_ids"])
-        if any(core & set(other["proposal"]["core_ids"]) or
+        if any(((not requirements or not requirements.allow_overlap) and overlap_ratio(candidate, c) > 0) or
+               core & set(other["proposal"]["core_ids"]) or
                repeated_story(candidate.transcript_excerpt, c.transcript_excerpt) or
                (candidate.start_ms, candidate.end_ms) == (c.start_ms, c.end_ms) or
                (row["proposal"]["lane"] == other["proposal"]["lane"] == "visual" and

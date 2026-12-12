@@ -24,7 +24,7 @@ from ..streambridge.source import BridgeError, resolve
 
 ID = re.compile(r"[0-9a-f]{32}\Z")
 TERMINAL = {"completed", "partial", "failed", "cancelled"}
-MAX_UPLOAD = 4 * 1024**3
+MAX_UPLOAD = 32 * 1024**3
 RESERVE = 256 * 1024**2
 
 
@@ -85,7 +85,7 @@ class Store:
 
     def upload(self, stream, length, name):
         if type(length) is not int or not 1 <= length <= MAX_UPLOAD:
-            raise ValueError("Select a nonempty video no larger than 4 GiB")
+            raise ValueError("Select a nonempty video no larger than 32 GiB")
         ext = Path(name).suffix.lower()
         if ext not in {".mp4", ".mov", ".mkv", ".webm", ".ts", ".avi", ".m4v", ".json"}:
             raise ValueError("Choose an MP4, MOV, MKV, WebM, TS, AVI, M4V or transcript JSON")
@@ -194,7 +194,7 @@ class Store:
                 "revision": latest["id"] if latest else None,
                 "feedback": current_feedback, "encoder": row.get("encoder")})
         return {"clips": output, "count_result": manifest.get("count_result"), "source_duration_ms": manifest.get("duration_ms"),
-                "requirements": manifest.get("requirements")}
+                "analysis_warnings": manifest.get("analysis_warnings", []), "requirements": manifest.get("requirements")}
 
     def clip(self, job, index, *, latest=True):
         manifest = self.manifest(job)
@@ -236,7 +236,7 @@ class Manager:
             raise ValueError("Job request must be an object")
         fields = {"source", "media_url", "feed_url", "upload", "transcript_upload", "rights_ref", "confirmed",
                   "requirements", "provider_model", "provider_confirmed", "transcribe", "asr_model", "asr_device",
-                  "twitch_download", "timeout", "kind", "live_seconds", "local_file", "local_transcript", "local_spool"}
+                  "youtube_download", "twitch_download", "timeout", "kind", "live_seconds", "local_file", "local_transcript", "local_spool"}
         if set(spec) - fields:
             raise ValueError("Unknown job parameters")
         policy = ClipControl.parse(spec.get("requirements", {}))
@@ -255,9 +255,9 @@ class Manager:
             raise ValueError("Choose an installed Whisper model name")
         if spec.get("asr_device", "cpu") not in {"cpu", "cuda"}:
             raise ValueError("Choose CPU or CUDA for Whisper")
-        timeout = spec.get("timeout", 3600)
-        if type(timeout) is not int or not 10 <= timeout <= 7200:
-            raise ValueError("Job timeout must be between 10 and 7200 seconds")
+        timeout = spec.get("timeout", 43200 if policy.mode == "EXACT" else 3600)
+        if type(timeout) is not int or not 10 <= timeout <= 43200:
+            raise ValueError("Job timeout must be between 10 and 43200 seconds")
         kind = spec.get("kind", "recording")
         if kind not in {"recording", "live", "monitor"}:
             raise ValueError("Select a recording or an authorized live feed")
@@ -280,7 +280,14 @@ class Manager:
         if kind == "monitor" and (not descriptor or descriptor.platform not in {"youtube", "twitch"} or secrets
                                   or spec.get("upload") or spec.get("local_file") or spec.get("local_spool")):
             raise ValueError("Monitoring requires a public YouTube video or Twitch channel URL without attached media")
-        if (kind == "recording" and descriptor and descriptor.platform in {"youtube", "twitch"} and
+        if kind != "recording" and policy.mode == "EXACT":
+            raise ValueError("Exact batches require a completed recording")
+        if spec.get("youtube_download") and (
+                spec["youtube_download"] is not True or kind != "recording" or not descriptor
+                or descriptor.platform != "youtube" or spec.get("upload") or spec.get("local_file")
+                or secrets or spec.get("twitch_download")):
+            raise ValueError("Choose one completed YouTube video without other media")
+        if (kind == "recording" and not spec.get("youtube_download") and descriptor and descriptor.platform in {"youtube", "twitch"} and
                 not (spec.get("upload") or spec.get("local_file") or secrets.get("media_url") or spec.get("twitch_download"))):
             raise BridgeError("media_unavailable",
                 "Attach the creator's original recording or an authorized HTTPS file. The platform share URL supplies metadata and playback.")
@@ -310,6 +317,10 @@ class Manager:
         requirements = ClipControl.parse(plan["requirements"]) if plan.get("requirements") else None
         if requirements:
             requirements.check_span(start_ms, end_ms, plan["source_duration_ms"])
+            if requirements.mode == "EXACT" and not requirements.allow_overlap:
+                for sibling in self.store.clips(parent)["clips"]:
+                    if sibling["index"] != clip_index and start_ms < sibling["end_ms"] and end_ms > sibling["start_ms"]:
+                        raise ValueError(f"That trim overlaps clip {sibling['index']}. Shorten one of the clips first.")
         elif not 0 <= start_ms < end_ms <= plan["source_duration_ms"]:
             raise ValueError("Boundaries are outside the source")
         if any((facecam_roi, gameplay_roi, protected_hud_roi, layout)):

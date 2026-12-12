@@ -5,10 +5,12 @@ from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
+from importlib.util import find_spec
 from pathlib import Path
 import re
 import secrets
-from shutil import disk_usage
+from shutil import disk_usage, which
 from threading import BoundedSemaphore
 from urllib.parse import parse_qs, unquote, urlsplit
 from zipfile import ZIP_STORED, ZipFile
@@ -23,7 +25,7 @@ from ..streambridge.source import BridgeError, embed, resolve
 from .jobs import ID, Manager, RESERVE, read, safe_path
 
 STATIC = Path(__file__).with_name("static")
-_PATTERN = re.compile(r"/api/jobs/([0-9a-f]{32})(?:/(retry|cancel|clips|zip)(?:/([1-9][0-9]?)/(play|download|revise|feedback|frame))?)?\Z")
+_PATTERN = re.compile(r"/api/jobs/([0-9a-f]{32})(?:/(retry|cancel|clips|zip)(?:/(100|[1-9][0-9]?)/(play|download|revise|feedback|frame))?)?\Z")
 _SECURITY = ("default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; "
              "img-src 'self' blob: https://i.ytimg.com https://*.twitchcdn.net https://*.jtvnw.net; "
              "frame-src https://www.youtube.com https://player.twitch.tv https://clips.twitch.tv; "
@@ -130,7 +132,13 @@ class StudioHandler(BaseHTTPRequestHandler):
         manager = self.server.manager
         store = manager.store
         if not mutate and path == "/api/session":
-            return self.data({"token": self.server.token, "presets": store.presets()})
+            return self.data({"token": self.server.token, "presets": store.presets(), "capabilities": {
+                "youtube": bool(find_spec("yt_dlp") or which("yt-dlp")),
+                "javascript": bool(which("deno") or which("node")),
+                "codex": bool(which("codex")),
+                "language": bool(os.getenv("CHOMP_STUDIO_MINILM")),
+                "yolox": Path(os.getenv("CHOMP_YOLOX", "models/yolox_s.onnx")).is_file(),
+            }})
         if not mutate and path == "/api/jobs":
             return self.data({"jobs": [store.public(row) for row in store.list()][:100]})
         if mutate and path == "/api/presets":
@@ -145,7 +153,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 raise ValueError("Select a local file with the file picker")
             source, error = inspect(source)
             availability = ("creator_feed_required" if source.live_status == "live" else
-                            "creator_original_required") if source.platform in {"youtube", "twitch"} else "attached_media_possible"
+                            "youtube_import_optional" if source.platform == "youtube" else "creator_original_required") if source.platform in {"youtube", "twitch"} else "attached_media_possible"
             return self.data({"source": source.public(), "metadata_error": error, "media_availability": availability,
                               "embed": embed(source, parent=self.headers["Host"].split(":")[0],
                                              origin="http://" + self.headers["Host"])})

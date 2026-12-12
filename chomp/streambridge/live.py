@@ -61,6 +61,8 @@ class LiveOptions:
     def __post_init__(self):
         if self.requirements:
             req = self.requirements
+            if req.mode == "EXACT":
+                raise ValueError("Exact batches require a completed recording")
             for field, value in {"max_clips": req.clips, "min_ms": req.bounds[0], "max_ms": req.bounds[1],
                 "audio_stream": req.audio_stream, "layout": req.layout, "hardware_profile": req.hardware}.items():
                 object.__setattr__(self, field, value)

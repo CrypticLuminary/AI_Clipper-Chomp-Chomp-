@@ -27,7 +27,7 @@ from .subject_lock import TRACK_REVISION, parse_subject_plan, subject_for_interv
 from .signals import audio_observations, chat_observations, final_evidence, nearby_text, read_chat, read_transcript, transcript_observations
 from .speakers import attribute_segments, candidate_speaker_context, read_speaker_turns, speaker_inventory
 
-_PIPELINE_VERSION = "stage1/0.5"
+_PIPELINE_VERSION = "stage1/0.6"
 _AUDIO_HOP_MS = 250
 
 
@@ -87,12 +87,19 @@ def process(
         facecam_roi, gameplay_roi = requirements.facecam_roi, requirements.gameplay_roi
         caption_position, audio_profile = requirements.caption_position, requirements.audio_profile
         proposals_per_hour = requirements.proposals_per_hour
-        if requirements.engine == "evolution":
+        if requirements.engine == "evolution" or requirements.mode == "EXACT":
             evolution = replace(evolution or EvolutionConfig(), profile=requirements.hardware,
                                 min_ms=requirements.bounds[0], max_ms=requirements.bounds[1],
                                 reasoning_calls=requirements.calls, reasoning_seconds=requirements.reasoning_seconds)
         else:
             evolution = None
+    batch = requirements is not None and requirements.mode == "EXACT"
+    weights = None
+    if batch and requirements.use_yolox:
+        import os
+        weights = Path(os.environ.get("CHOMP_YOLOX", "models/yolox_s.onnx"))
+        if not weights.is_file():
+            raise ValueError("Set CHOMP_YOLOX to a local YOLOX-S ONNX model or disable object evidence")
     if not rights_ref.strip():
         raise ValueError("A nonempty rights reference is required")
     if type(limit) is not int or not 0 <= limit <= MAX_CLIPS or not 0 <= min_score <= 100:
@@ -161,6 +168,11 @@ def process(
     }
     if requirements:
         config["requirements"] = asdict(requirements)
+    if batch:
+        config["batch_version"] = 6
+        config["yolox_sha256"] = digest_file(weights) if weights else None
+        if weights and requirements.source_range(duration_ms)[1] - (requirements.source_start_ms or 0) > 900_000:
+            config["yolox_sampling"] = "dense"
     if source_link is not None:
         config["source_link"] = source_link
     if evolution is not None:
@@ -253,15 +265,22 @@ def process(
                 if evolution is not None:
                     diagnostics.update(audio_cache_hit=audio_cached,
                                        audio_scan_seconds=round(perf_counter() - analysis_started, 3))
-                    records, selected, evolution_report = run_evolution(
-                        evolution, source=media, source_id=source_id, duration=duration_ms, cache=cache,
-                        transcript=transcript, turns=turns, observations=observations, audio=audio,
-                        audio_stream=audio_stream, audio_hop=_AUDIO_HOP_MS,
-                        asr={"producer": "transcript-sidecar/1", "sha256": config["transcript"]} if transcript_path
-                            else diagnostics_asr or {"producer": "missing-asr"},
-                        provider=evolution_provider, proposals_per_hour=proposals_per_hour,
-                        limit=limit, min_score=min_score, requirements=requirements, progress=tick,
-                    )
+                    if batch:
+                        from .batch import plan
+                        records, selected, evolution_report = plan(
+                            source=media, source_id=source_id, duration=duration_ms, cache=cache,
+                            transcript=transcript, observations=observations, requirements=requirements,
+                            config=evolution, provider=evolution_provider, tick=tick, weights=weights)
+                    else:
+                        records, selected, evolution_report = run_evolution(
+                            evolution, source=media, source_id=source_id, duration=duration_ms, cache=cache,
+                            transcript=transcript, turns=turns, observations=observations, audio=audio,
+                            audio_stream=audio_stream, audio_hop=_AUDIO_HOP_MS,
+                            asr={"producer": "transcript-sidecar/1", "sha256": config["transcript"]} if transcript_path
+                                else diagnostics_asr or {"producer": "missing-asr"},
+                            provider=evolution_provider, proposals_per_hour=proposals_per_hour,
+                            limit=limit, min_score=min_score, requirements=requirements, progress=tick,
+                        )
                     diagnostics.update(evolution_report["timing"])
                     if asr_error:
                         evolution_report["availability"]["utterance"] = {
@@ -347,7 +366,8 @@ def process(
                                                     "candidate": candidate.to_dict(), "boundary": asdict(decision),
                                                     "judgment": judgment, "judgment_context": context,
                                                     "decision": reason, "reason_detail": error_detail}))
-                    selected = select(eligible, max_clips=limit, min_score=min_score)
+                    selected = select(eligible, max_clips=limit, min_score=min_score,
+                                      overlap_threshold=.25 if requirements and requirements.allow_overlap else 0)
                     selected_ids = {id(candidate) for candidate in selected}
                     by_object = {}
                     for candidate, row in records:
@@ -401,6 +421,11 @@ def process(
                             else:
                                 framing = plan_framing(media, start_ms, end_ms, layout if overrides is None else "fit",
                                                        facecam_roi if overrides is None else None, facecam_model)
+                            if (batch and layout == "shorts" and overrides is None and not subject_plan and not anchor
+                                    and (framing.layout == "letterbox" or any(
+                                        s.layout == "letterbox" for s in framing.segments))):
+                                framing = plan_framing(media, start_ms, end_ms, "fit", None)
+                                record["framing_fallback"] = "fit"
                             clip_text = transcript
                             caption_source, caption_source_hash = snapshot, transcript_hash
                             if caption_asr and transcriber and (evolution is None or not internal_asr):
@@ -440,6 +465,8 @@ def process(
                             for item in clip_work.iterdir():
                                 item.replace(work / item.name)
                             clip_work.rmdir()
+                        if record.get("framing_fallback"):
+                            clip["warnings"].append("Full-source fit used because the automatic crop was uncertain.")
                         assets.append({**clip, "candidate_id": record["candidate_id"],
                                        "candidate": record["candidate"], "boundary": record["boundary"]})
 
@@ -492,6 +519,24 @@ def process(
                             evolution_artifact_sha256={item.name: digest_file(item) for item in work.iterdir()
                                                        if item.name in {"candidates.json", "evolution_evidence.json",
                                                                         "review.html", "transcript.json"}})
+                    if batch:
+                        manifest["candidate_count"] = evolution_report["pool_size"]
+                        manifest["ranking_notice"] = "Exact batch. Check the evidence and review each cut before sharing."
+                        counts = manifest["count_result"]
+                        counts["reserve_cuts"] = sum(c["candidate"]["ranking_method"] == "batch_reserve" for c in assets)
+                        counts["director_cuts"] = sum(c["candidate"]["ranking_method"] == "batch_director" for c in assets)
+                        if counts["shortfall"]:
+                            manifest["analysis_status"] = "partial"
+                            a, b = requirements.source_range(duration_ms)
+                            if not requirements.allow_overlap and b-a < limit * requirements.bounds[0]:
+                                counts["explanation"] = "Recording range too short for this count at the minimum length."
+                        warning_start = len(manifest["warnings"])
+                        for key, state in evolution_report["availability"].items():
+                            if state.get("state") == "failed":
+                                manifest["warnings"].append(f"{key} unavailable. {state.get('reason', '')}")
+                        if evolution_report["reasoning"].get("errors"):
+                            manifest["warnings"].append("Some Director reviews failed. Local selections are marked.")
+                        manifest["analysis_warnings"] = manifest["warnings"][warning_start:]
                     if source_link is not None:
                         manifest["source_link"] = source_link
                     write_json(work / manifest_path.name, manifest)
