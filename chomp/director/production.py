@@ -84,7 +84,8 @@ def _verify_cached_manifest(manifest, *, report, selected, source, transcript, j
                     "facecam_roi_px", "gameplay_roi_px", "audio_mean_dbfs", "loudness"):
             if canonical.get(key) != clip.get(key):
                 raise ValueError("Cached Director entry differs from its rendered manual manifest")
-        captions = build_captions(segments, left, right, report["duration_ms"])
+        width, height = PROFILES[config["profile"]]
+        captions = build_captions(segments, left, right, report["duration_ms"], portrait=height>width)
         if campaign.captions and not captions.count:
             raise ValueError("Required Director captions cannot be generated")
         if type(clip.get("caption_cues")) is not int or clip["caption_cues"] != captions.count:
@@ -103,7 +104,6 @@ def _verify_cached_manifest(manifest, *, report, selected, source, transcript, j
                 raise ValueError("Cached Director expected artifact path is missing or modified")
         _verify_artifacts(clip)
         edit = json.loads(Path(clip["edit_spec"]).read_text(encoding="utf-8"))
-        width, height = PROFILES[config["profile"]]
         expected_edit = {"schema_version": SCHEMA, "source_id": report["source_id"], "source": str(source),
                          "source_start_ms": left, "source_end_ms": right, "audio_stream": report["audio_stream"],
                          "width": width, "height": height, "profile": config["profile"], "rights_ref": campaign.rights_ref}

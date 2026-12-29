@@ -20,7 +20,7 @@ from .sound import SoundCue, cues_in_range
 
 SAMPLE_RATE = 2000
 SOURCE_CLOCK_AUDIO_FILTER = "aresample=async=1:first_pts=0"
-RENDER_VERSION = 9
+RENDER_VERSION = 14
 LAYOUTS = {"facecam-gameplay", "gameplay-only", "fit", "letterbox"}
 Rectangle = tuple[int, int, int, int]
 
@@ -83,18 +83,51 @@ def exec_checked(args: list[str], *, timeout: float = 900, cwd: Path | None = No
 def probe(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(path)
-    result = exec_checked(["ffprobe", "-v", "error", "-show_entries", "format=duration,start_time",
+    result = exec_checked(["ffprobe", "-v", "error", "-show_entries",
+                           "format=duration,start_time,format_name:format_tags=ENCODER",
                            "-show_streams", "-of", "json", str(path)], timeout=60)
     info = json.loads(result.stdout)
+    duration_ms = duration_on_source_clock(info)
+    if not any(s.get("codec_type") == "audio" for s in info.get("streams", [])):
+        raise ValueError("Source must contain an audio stream for the VOD baseline")
+    return {"duration_ms": duration_ms, "streams": info["streams"]}
+
+
+def duration_on_source_clock(info: dict) -> int:
+    """Return FFprobe metadata's duration on the same clock as relative input seeks."""
     try:
-        duration_ms = round(float(info["format"]["duration"]) * 1000)
+        duration = float(info["format"]["duration"])
+        duration_ms = round((duration - _matroska_origin(info, duration)) * 1000)
     except (ValueError, KeyError, TypeError, OverflowError) as exc:
         raise ValueError("Source has no known duration") from exc
     if duration_ms <= 0:
         raise ValueError("Source duration must be positive and finite")
-    if not any(s.get("codec_type") == "audio" for s in info.get("streams", [])):
-        raise ValueError("Source must contain an audio stream for the VOD baseline")
-    return {"duration_ms": duration_ms, "streams": info["streams"]}
+    return duration_ms
+
+
+def _matroska_origin(info: dict, duration: float) -> float:
+    """Lavf writes Matroska DURATION tags and Segment Duration on the packet clock."""
+    container = info["format"]
+    if (container.get("format_name") != "matroska,webm"
+            or not container.get("tags", {}).get("ENCODER", "").startswith("Lavf")):
+        return 0.0
+    try:
+        origin = float(container.get("start_time", "0"))
+    except (ValueError, TypeError):
+        return 0.0
+    if not 0 < origin < duration:
+        return 0.0
+    for stream in info.get("streams", []):
+        if stream.get("codec_type") not in {"video", "audio"}:
+            continue
+        tag = stream.get("tags", {}).get("DURATION", "")
+        match = re.fullmatch(r"(\d+):([0-5]\d):([0-5]\d\.\d+)", tag)
+        if match:
+            hours, minutes, seconds = map(float, match.groups())
+            end = hours * 3600 + minutes * 60 + seconds
+            if abs(end - duration) <= .001:
+                return origin
+    return 0.0
 
 
 def check_audio_track(meta: dict, audio_stream: int) -> None:
@@ -237,7 +270,7 @@ def validate_roi(roi: Rectangle | None, vw: int, vh: int, name: str) -> Rectangl
 
 
 def _composite(inp: str, dst: str, seg: LayoutSegment, width: int, height: int, label: str,
-               sar: Fraction) -> str:
+               sar: Fraction, lift_fit: bool = False) -> str:
     def crop(roi: Rectangle | None, path: tuple = ()) -> str:
         choice = ""
         if roi is not None:
@@ -290,17 +323,19 @@ def _composite(inp: str, dst: str, seg: LayoutSegment, width: int, height: int, 
                 f"{game}"
                 f"{order}vstack=inputs=2,format=yuv420p{dst}")
     if seg.layout == "fit":
+        # Reserve a clean caption band beneath landscape footage in a portrait canvas.
+        top = "(H-h)*0.37" if lift_fit else "(H-h)/2"
         blur_w, blur_h = max(2, width // 6 * 2), max(2, height // 6 * 2)
         return (f"{inp}{game_crop}split=2[{label}fg][{label}bg];"
                 f"[{label}fg]scale={width}:{height}:force_original_aspect_ratio=decrease:"
                 f"force_divisible_by=2,setsar=1[{label}fit];"
                 f"[{label}bg]{scale(blur_w, blur_h, True)},gblur=sigma=10,"
                 f"eq=brightness=-0.19:saturation=0.55,scale={width}:{height},setsar=1[{label}blur];"
-                f"[{label}blur][{label}fit]overlay=(W-w)/2:(H-h)/2,format=yuv420p{dst}")
+                f"[{label}blur][{label}fit]overlay=(W-w)/2:{top},format=yuv420p{dst}")
     return f"{inp}{game_crop}{scale(width, height, seg.layout == 'gameplay-only' and not seg.preserve_gameplay)},format=yuv420p{dst}"
 
 
-def _hook_ass(title: str, width: int, height: int, y: int, length_ms: int) -> str:
+def _hook_ass(title: str, width: int, height: int, y: int, length_ms: int, *, closing=False) -> str:
     text = " ".join(title.split()).translate(str.maketrans({"{": "(", "}": ")", "\\": "∖"}))
     if len(text) > 72:
         raise ValueError("Shorten the hook title")
@@ -308,10 +343,14 @@ def _hook_ass(title: str, width: int, height: int, y: int, length_ms: int) -> st
     if len(text) > 24 and len(words) > 1:
         options = [(" ".join(words[:i]), " ".join(words[i:])) for i in range(1, len(words))]
         text = "\\N".join(min(options, key=lambda parts: max(map(len, parts))))
-    end = min(175, length_ms // 10)
+    end = length_ms // 10 if closing else min(175, length_ms // 10)
+    start = max(0,end-280) if closing else 0
+    def stamp(t):
+        return f"0:{t//6000:02}:{t//100%60:02}.{t%100:02}"
     if end <= 0:
         raise ValueError("The clip is too short for a hook")
-    font = round(width * .064)
+    longest = max(map(len,text.split("\\N")))
+    font = max(1,round(min(width*(.048 if closing else .057), width*1.28/max(1,longest), height*.081)))
     return (
         f"[Script Info]\nScriptType: v4.00+\nPlayResX: {width}\nPlayResY: {height}\nWrapStyle: 2\n"
         "[V4+ Styles]\n"
@@ -321,7 +360,7 @@ def _hook_ass(title: str, width: int, height: int, y: int, length_ms: int) -> st
         f"Style: Hook,Arial,{font},&H00EAFBFF,&H00EAFBFF,&H670B111A,&H670B111A,"
         f"-1,0,0,0,100,100,0,0,3,{max(3, width // 76)},0,5,0,0,0,1\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-        f"Dialogue: 0,0:00:00.00,0:00:{end // 100:02}.{end % 100:02},Hook,,0,0,0,,"
+        f"Dialogue: 0,{stamp(start)},{stamp(end)},Hook,,0,0,0,,"
         f"{{\\pos({width // 2},{y})\\fad(80,120)}}{text}\n"
     )
 
@@ -335,7 +374,8 @@ def render_preview(
     layout: str = "auto", audio_stream: int = 0, fit_facecam: bool = False,
     preserve_gameplay: bool = False, segments: tuple[LayoutSegment, ...] = (),
     caption_position: str = "lower", audio_profile: str = "original", shorts: bool = False,
-    hook: str | None = None, sound_cues: tuple[SoundCue, ...] = (),
+    caption_theme: str = "classic",
+    hook: str | None = None, closing_cta: str = "", sound_cues: tuple[SoundCue, ...] = (),
     shot_plan: dict | None = None, shot_evidence: dict | None = None,
     prefer_nvenc: bool = False,
 ) -> dict | None:
@@ -348,6 +388,7 @@ def render_preview(
     meta = probe(source)
     checked_span(start_ms, end_ms, meta["duration_ms"])
     video = next((stream for stream in meta["streams"] if stream.get("codec_type") == "video"), None)
+    lift_fit = bool(height>width and captions_path and caption_position=="lower")
     if not video:
         raise ValueError("The source has no video stream to render")
     if any(type(size) is not int or size < 8 or size % 2 for size in (width, height)):
@@ -375,7 +416,7 @@ def render_preview(
 
         if shot_evidence is None:
             raise ValueError("A Director shot plan requires its independent evidence ledger")
-        if segments or facecam_roi or gameplay_roi or hook or sound_cues or audio_profile != "original":
+        if segments or facecam_roi or gameplay_roi or hook or closing_cta or sound_cues or audio_profile != "original":
             raise ValueError("ShotComposer owns visual composition and preserves original audio; remove conflicting overrides")
         if (shot_plan["start_ms"], shot_plan["end_ms"], shot_plan["canvas"]["width"], shot_plan["canvas"]["height"],
                 shot_evidence["source"]["audio_stream"]) != (start_ms, end_ms, width, height, audio_stream):
@@ -445,9 +486,9 @@ def render_preview(
     elif len(segments) == 1 and not full_source_shorts:
         if variable_rate:
             graph = (f"[0:v:0]fps={nominal_rate}:start_time=0[vfr_source];" +
-                     _composite("[vfr_source]", "[stage]", segments[0], width, height, "a", sar))
+                     _composite("[vfr_source]", "[stage]", segments[0], width, height, "a", sar, lift_fit))
         else:
-            graph = _composite("[0:v:0]", "[stage]", segments[0], width, height, "a", sar)
+            graph = _composite("[0:v:0]", "[stage]", segments[0], width, height, "a", sar, lift_fit)
     else:
         try:
             rate = Fraction(video["avg_frame_rate"])
@@ -462,7 +503,7 @@ def render_preview(
         clock = f"[0:v:0]fps={rate}:start_time=0"
         if full_source_shorts:
             graph = (f"{clock},trim=end={duration}[full_source];"
-                     + _composite("[full_source]", "[stage]", segments[0], width, height, "a", sar))
+                     + _composite("[full_source]", "[stage]", segments[0], width, height, "a", sar, lift_fit))
         else:
             inputs = "".join(f"[input{i}]" for i in range(len(segments)))
             filters = [f"{clock},split={len(segments)}{inputs}"]
@@ -471,26 +512,50 @@ def render_preview(
                 finish = _seconds(seg.end_ms - start_ms)
                 # An end trim on each split branch lets concat finish the branch at the cut.
                 filters.append(f"[input{i}]trim=start={begin}:end={finish},setpts=PTS-STARTPTS[part{i}]")
-                filters.append(_composite(f"[part{i}]", f"[view{i}]", seg, width, height, f"x{i}", sar))
+                filters.append(_composite(f"[part{i}]", f"[view{i}]", seg, width, height, f"x{i}", sar, lift_fit))
             views = "".join(f"[view{i}]" for i in range(len(segments)))
             filters.append(f"{views}concat=n={len(segments)}:v=1:a=0[stage]")
             graph = ";".join(filters)
 
-    with tempfile.TemporaryDirectory(prefix=".render-", dir=output.parent) as scratch, staged_file(output) as staged:
+    # Windows CreateProcess rejects long working directories even when Python
+    # can create the directory. Only the disposable filter files need a short cwd.
+    scratch_root = output.parent
+    if sys.platform == "win32" and len(str(output.parent.resolve())) > 232:
+        scratch_root = Path(tempfile.gettempdir())
+    with tempfile.TemporaryDirectory(prefix=".render-", dir=scratch_root) as scratch, staged_file(output) as staged:
         scratch = Path(scratch)
         stage = "[stage]"
         if hook:
             opening = segments[0]
             seam = (opening.camera_fraction if opening.layout == "facecam-gameplay"
                     and opening.camera_slot == "top" else .0)
-            y = round(height * (seam + .105 if seam else .13))
+            y = round(height * (seam + .105 if seam else (.188 if height>width else .13)))
+            if captions_path and caption_position == "upper" and not seam:
+                y = round(height * (.17 if height>width else .34))
             (scratch / "hook.ass").write_text(_hook_ass(hook, width, height, y, end_ms - start_ms), encoding="utf-8")
             graph += f";{stage}ass=filename=hook.ass[hook]"
             stage = "[hook]"
+        if closing_cta:
+            y = round(height * (.63 if captions_path and caption_position == "upper" else .19))
+            if hook and end_ms-start_ms < 4550:
+                y = round(height * .61)
+            (scratch / "cta.ass").write_text(
+                _hook_ass(closing_cta,width,height,y,end_ms-start_ms,closing=True),encoding="utf-8")
+            graph += f";{stage}ass=filename=cta.ass[cta]"
+            stage = "[cta]"
         if captions_path is not None:
             if not captions_path.is_file():
                 raise ValueError(f"Caption file does not exist: {captions_path}")
-            if captions_path.stat().st_size:
+            if captions_path.stat().st_size and height>width:
+                from .finishing import portrait_ass
+                placement = caption_position
+                if shorts and placement=="lower" and any(s.camera_slot=="bottom" and s.layout=="facecam-gameplay" for s in segments):
+                    placement="middle"
+                overlay = portrait_ass(captions_path.read_text(encoding="utf-8-sig"),width,height,
+                                       caption_theme,placement,opening=hook)
+                (scratch/"speech.ass").write_text(overlay,encoding="utf-8")
+                graph += f";{stage}ass=filename=speech.ass[out]"
+            elif captions_path.stat().st_size:
                 shutil.copyfile(captions_path, scratch / "captions.srt")
                 alignment = {"lower": 2, "middle": 5, "upper": 8}[caption_position]
                 if shorts:
@@ -504,6 +569,8 @@ def render_preview(
                 else:
                     style = (f"FontName=Arial,FontSize=11,Alignment={alignment},"
                              "MarginV=30,MarginL=22,MarginR=24,Outline=1.4,Shadow=0")
+                from .finishing import caption_style
+                style = caption_style(style,caption_theme)
                 graph += f";{stage}subtitles=filename=captions.srt:force_style='{style}'[out]"
             else:
                 graph += f";{stage}null[out]"

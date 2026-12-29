@@ -1,0 +1,698 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:chomp-chomp:campaign-profile:1.0",
+  "title": "Chomp-Chomp campaign profile",
+  "description": "Structural envelope only. Requires target registry, semantic checks, authoritative evidence, and runtime approval gates. Unknown never grants permission.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "review_required",
+        "approved",
+        "superseded",
+        "revoked"
+      ]
+    },
+    "campaign": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "campaign_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bounty_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "canonical_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operator": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "creators": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sponsors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "type": {
+          "enum": [
+            "clipping",
+            "reposting",
+            "logo",
+            "sound",
+            "ugc",
+            "slideshow",
+            "long_form",
+            "other",
+            "unknown"
+          ]
+        },
+        "state": {
+          "enum": [
+            "open",
+            "application",
+            "paused",
+            "closed",
+            "exhausted",
+            "unknown"
+          ]
+        },
+        "start_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "end_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retrieved_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "campaign_id",
+        "bounty_id",
+        "canonical_url",
+        "title",
+        "operator",
+        "creators",
+        "sponsors",
+        "type",
+        "state",
+        "start_at",
+        "end_at",
+        "retrieved_at"
+      ],
+      "additionalProperties": false
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/source"
+      }
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/asset"
+      }
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/rule"
+      }
+    },
+    "unresolved_questions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "approval": {
+      "type": "object",
+      "properties": {
+        "approved_by": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "approved_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence_snapshot_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "approved_by",
+        "approved_at",
+        "evidence_snapshot_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "local_defaults": {
+      "type": "object",
+      "description": "Draft rendering preferences only; never treated as campaign permission."
+    }
+  },
+  "required": [
+    "schema_version",
+    "profile_id",
+    "revision",
+    "status",
+    "campaign",
+    "sources",
+    "assets",
+    "rules",
+    "unresolved_questions",
+    "approval",
+    "local_defaults"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locator": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "excerpt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retrieved_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authority": {
+          "enum": [
+            "official_campaign",
+            "official_platform",
+            "organizer_confirmation",
+            "user_supplied",
+            "discovery_only",
+            "local_default"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url",
+        "locator",
+        "excerpt",
+        "retrieved_at",
+        "authority",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "minLength": 1
+            },
+            "operator": {
+              "enum": [
+                "eq",
+                "neq",
+                "gt",
+                "gte",
+                "lt",
+                "lte",
+                "between",
+                "in",
+                "not_in",
+                "contains_all",
+                "contains_any",
+                "matches",
+                "required",
+                "forbidden",
+                "subset_of",
+                "within_intervals",
+                "custom"
+              ]
+            },
+            "value": {}
+          },
+          "required": [
+            "target",
+            "operator",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "all_of": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/condition"
+              }
+            }
+          },
+          "required": [
+            "all_of"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "any_of": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/condition"
+              }
+            }
+          },
+          "required": [
+            "any_of"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "not": {
+              "$ref": "#/$defs/condition"
+            }
+          },
+          "required": [
+            "not"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "rule": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operator": {
+          "enum": [
+            "eq",
+            "neq",
+            "gt",
+            "gte",
+            "lt",
+            "lte",
+            "between",
+            "in",
+            "not_in",
+            "contains_all",
+            "contains_any",
+            "matches",
+            "required",
+            "forbidden",
+            "subset_of",
+            "within_intervals",
+            "custom"
+          ]
+        },
+        "value": {},
+        "severity": {
+          "enum": [
+            "hard",
+            "preference",
+            "commercial",
+            "advisory"
+          ]
+        },
+        "stages": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "import",
+              "source",
+              "discovery",
+              "render",
+              "qa",
+              "publish",
+              "tracking",
+              "human"
+            ]
+          }
+        },
+        "verification": {
+          "enum": [
+            "deterministic",
+            "model_assisted",
+            "human",
+            "provider",
+            "mixed"
+          ]
+        },
+        "scope": {
+          "type": "object",
+          "description": "Registry-defined scope: media ID, account, destination, bounty, time window, measurement denominator or similar."
+        },
+        "state": {
+          "enum": [
+            "confirmed",
+            "unknown",
+            "conflict",
+            "proposed",
+            "not_applicable"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        },
+        "when": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/condition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "target",
+        "operator",
+        "value",
+        "severity",
+        "stages",
+        "verification",
+        "scope",
+        "state",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "confirmed"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "then": {
+            "properties": {
+              "evidence": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "interval": {
+      "type": "object",
+      "properties": {
+        "start_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "boundary_state": {
+          "enum": [
+            "confirmed",
+            "unknown",
+            "conflict"
+          ]
+        }
+      },
+      "required": [
+        "start_ms",
+        "end_ms",
+        "boundary_state"
+      ],
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "media_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platform": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channel_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event_date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timezone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rights_state": {
+          "enum": [
+            "confirmed",
+            "unknown",
+            "denied",
+            "conflict"
+          ]
+        },
+        "intervals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/interval"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        }
+      },
+      "required": [
+        "media_id",
+        "url",
+        "platform",
+        "channel_id",
+        "event_date",
+        "timezone",
+        "rights_state",
+        "intervals",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "asset": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "logo",
+            "watermark",
+            "font",
+            "audio",
+            "video",
+            "image",
+            "document",
+            "template",
+            "other"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rights_state": {
+          "enum": [
+            "confirmed",
+            "unknown",
+            "denied",
+            "conflict"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "url",
+        "local_path",
+        "sha256",
+        "rights_state",
+        "evidence"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "approved"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "unresolved_questions": {
+            "maxItems": 0
+          },
+          "rules": {
+            "minItems": 1
+          },
+          "approval": {
+            "properties": {
+              "approved_by": {
+                "type": "string",
+                "minLength": 1
+              },
+              "approved_at": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence_snapshot_sha256": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

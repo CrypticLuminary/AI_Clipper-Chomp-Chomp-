@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from shutil import disk_usage
@@ -19,7 +20,7 @@ from .clipwork import PROFILES, SCHEMA, create_clip, read_layout_plan, review_pa
 from .discovery import discover
 from .editorial import EditorialProvider, context_for, judge_cached, story_boundary
 from .evolution import EvolutionConfig, run_evolution
-from .framing import facecam_fingerprint, plan_framing
+from .framing import FramingPlan, facecam_fingerprint, plan_framing, recurring_panel
 from .media import RENDER_VERSION, check_audio_track, probe, scan_audio
 from .ranking import duplicate, heuristic_rank, quality, select
 from .reframe import StreamerAnchor, cached_shorts_plan, oriented_size, vision_fingerprint
@@ -29,6 +30,14 @@ from .speakers import attribute_segments, candidate_speaker_context, read_speake
 
 _PIPELINE_VERSION = "stage1/0.6"
 _AUDIO_HOP_MS = 250
+
+
+def _fit_fallback(media: Path, start_ms: int, end_ms: int, original: FramingPlan) -> FramingPlan:
+    fit = plan_framing(media, start_ms, end_ms, "fit", None)
+    # Preserve the reason for declining a crop in both the edit and review queue.
+    if (original.detection or {}).get("competing_face_tracks"):
+        return replace(fit, warnings=tuple(dict.fromkeys((*original.warnings, *fit.warnings))))
+    return fit
 
 
 def transcribe_media(media: Path, model: str = "small", device: str = "cpu", *,
@@ -87,13 +96,15 @@ def process(
         facecam_roi, gameplay_roi = requirements.facecam_roi, requirements.gameplay_roi
         caption_position, audio_profile = requirements.caption_position, requirements.audio_profile
         proposals_per_hour = requirements.proposals_per_hour
-        if requirements.engine == "evolution" or requirements.mode == "EXACT":
+        if requirements.engine == "evolution" or requirements.batch:
             evolution = replace(evolution or EvolutionConfig(), profile=requirements.hardware,
                                 min_ms=requirements.bounds[0], max_ms=requirements.bounds[1],
                                 reasoning_calls=requirements.calls, reasoning_seconds=requirements.reasoning_seconds)
         else:
             evolution = None
-    batch = requirements is not None and requirements.mode == "EXACT"
+    batch = requirements is not None and requirements.batch
+    if batch and requirements.mode == "STORY" and limit and evolution_provider is None:
+        raise ValueError("Choose a local or Codex Director for story editing")
     weights = None
     if batch and requirements.use_yolox:
         import os
@@ -169,7 +180,10 @@ def process(
     if requirements:
         config["requirements"] = asdict(requirements)
     if batch:
-        config["batch_version"] = 6
+        config["batch_version"] = 17 if requirements.mode == "STORY" else 9
+        if (requirements.mode == "STORY" and not requirements.dialogue_only
+                and getattr(evolution_provider, "timeline", False)):
+            config["visual_sampling"] = "adaptive-v1" if os.getenv("CHOMP_TRIAL_VISUAL") == "1" else "stock"
         config["yolox_sha256"] = digest_file(weights) if weights else None
         if weights and requirements.source_range(duration_ms)[1] - (requirements.source_start_ms or 0) > 900_000:
             config["yolox_sampling"] = "dense"
@@ -221,9 +235,14 @@ def process(
                 if transcript_path:
                     transcript = read_transcript(transcript_path, duration_ms)
                 elif internal_asr and transcriber:
+                    def report_transcript(completed_ms, total_ms):
+                        tick("transcribing", transcript_completed_ms=completed_ms, transcript_total_ms=total_ms)
+
                     try:
                         transcript, _ = transcriber.cached(cache, media, source_id, duration_ms, audio_stream,
-                                                           **({"words": True} if evolution is not None else {}))
+                                                           words=evolution is not None, progress=report_transcript)
+                    except InterruptedError:
+                        raise
                     except (OSError, ValueError, RuntimeError) as exc:
                         if evolution is None:
                             raise
@@ -233,9 +252,12 @@ def process(
                         if asr_device == "cuda":
                             try:
                                 cpu = LocalTranscriber(asr_model, "cpu", asr_language, **asr_options)
-                                transcript, _ = cpu.cached(cache, media, source_id, duration_ms, audio_stream, words=True)
+                                transcript, _ = cpu.cached(cache, media, source_id, duration_ms, audio_stream,
+                                                           words=True, progress=report_transcript)
                                 diagnostics_asr = cpu.fingerprint
                                 transcriber = cpu
+                            except InterruptedError:
+                                raise
                             except (OSError, ValueError, RuntimeError) as cpu_error:
                                 asr_error = f"{asr_error}; CPU fallback: {cpu_error}"
                 else:
@@ -281,6 +303,21 @@ def process(
                             provider=evolution_provider, proposals_per_hour=proposals_per_hour,
                             limit=limit, min_score=min_score, requirements=requirements, progress=tick,
                         )
+                    if batch and requirements.mode == "STORY":
+                        pending = getattr(evolution_provider, "pending", [])
+                        if pending:
+                            raise ValueError(f"{len(pending)} story packets awaiting review in {pending[0].parent}")
+                        review = evolution_report["reasoning"]
+                        if not records and review.get("errors"):
+                            # Preserve the decisions for diagnosis even when no playable review can be built.
+                            write_json(cache / "failed-story" / (job_id+".json"),review)
+                            if (getattr(evolution_provider, "name", None) == "codex_cli"
+                                    and "provider_unavailable" in review["errors"]):
+                                raise ValueError("Codex CLI is unavailable. Check that Studio can find codex, "
+                                                 "that codex login status shows ChatGPT, and that the CLI can "
+                                                 "write to its state directory. You can also select a local editor.")
+                            raise ValueError("No stories could be verified. Director reported " +
+                                             ", ".join(sorted(set(review["errors"]))))
                     diagnostics.update(evolution_report["timing"])
                     if asr_error:
                         evolution_report["availability"]["utterance"] = {
@@ -424,8 +461,13 @@ def process(
                             if (batch and layout == "shorts" and overrides is None and not subject_plan and not anchor
                                     and (framing.layout == "letterbox" or any(
                                         s.layout == "letterbox" for s in framing.segments))):
-                                framing = plan_framing(media, start_ms, end_ms, "fit", None)
-                                record["framing_fallback"] = "fit"
+                                panel = (recurring_panel(media,start_ms,end_ms,facecam_model)
+                                         if not requirements.protected_hud_roi and not gameplay_roi and requirements.aspect=="9:16" else None)
+                                if panel is not None:
+                                    framing = panel
+                                else:
+                                    framing = _fit_fallback(media, start_ms, end_ms, framing)
+                                    record["framing_fallback"] = "fit"
                             clip_text = transcript
                             caption_source, caption_source_hash = snapshot, transcript_hash
                             if caption_asr and transcriber and (evolution is None or not internal_asr):
@@ -441,6 +483,12 @@ def process(
                                     if evolution is None:
                                         raise
                                     record["caption_refinement_error"] = str(exc)
+                            from .finishing import effects
+                            sounds = effects(output_root, record, requirements, start_ms, end_ms)
+                            clip_requirements = requirements
+                            if requirements and requirements.closing_cta and requirements.alternate_ctas:
+                                rotation = list(dict.fromkeys([requirements.closing_cta,*requirements.alternate_ctas]))
+                                clip_requirements = replace(requirements,closing_cta=rotation[len(assets)%len(rotation)])
                             clip = create_clip(
                                 clip_work, job_dir, f"candidate_{i:02d}", source=media, source_id=source_id,
                                 rights_ref=rights_ref, start_ms=start_ms, end_ms=end_ms, duration_ms=duration_ms,
@@ -450,8 +498,9 @@ def process(
                                 layout_override=overrides,
                                 shorts_style=layout == "shorts",
                                 title=title, title_source="cited_dialogue", burn_hook=burn_hook,
+                                **({"sound_cues":sounds} if sounds else {}),
                                 **({"source_link": source_link} if source_link is not None else {}),
-                                **({"requirements": requirements} if requirements is not None else {}),
+                                **({"requirements": clip_requirements} if clip_requirements is not None else {}),
                             )
                         except (OSError, ValueError, RuntimeError) as exc:
                             if evolution is None:
@@ -525,6 +574,19 @@ def process(
                         counts = manifest["count_result"]
                         counts["reserve_cuts"] = sum(c["candidate"]["ranking_method"] == "batch_reserve" for c in assets)
                         counts["director_cuts"] = sum(c["candidate"]["ranking_method"] == "batch_director" for c in assets)
+                        story_mode = requirements.mode == "STORY"
+                        review = evolution_report["reasoning"]
+                        if story_mode:
+                            manifest["ranking_notice"] = "Two-pass story review. Verify the cited beats in playback."
+                            counts["director_cuts"] = sum(c["candidate"]["ranking_method"] == "batch_story" for c in assets)
+                            counts["scenes_seen"] = sum("events" in p for p in review.get("packets", []))
+                            counts["scenes_total"] = review.get("scenes", 0)
+                            counts["reused_calls"] = review.get("cache_hits",0)
+                            counts["model_calls"] = review.get("calls", 0) - counts["reused_calls"]
+                            if "editor_model" in review:
+                                counts.update(editor_model=review["editor_model"],switches=review["switches"])
+                            if counts["shortfall"]:
+                                counts["explanation"] = "Too few complete, distinct stories passed review and export. No filler was added."
                         if counts["shortfall"]:
                             manifest["analysis_status"] = "partial"
                             a, b = requirements.source_range(duration_ms)
@@ -534,8 +596,14 @@ def process(
                         for key, state in evolution_report["availability"].items():
                             if state.get("state") == "failed":
                                 manifest["warnings"].append(f"{key} unavailable. {state.get('reason', '')}")
-                        if evolution_report["reasoning"].get("errors"):
-                            manifest["warnings"].append("Some Director reviews failed. Local selections are marked.")
+                        if story_mode and counts["scenes_seen"] < counts["scenes_total"]:
+                            manifest["warnings"].append("Some scenes were not reviewed. Check the analysis budget and evidence.")
+                        if review.get("errors"):
+                            if story_mode:
+                                manifest["analysis_status"] = "partial"
+                                manifest["warnings"].append("Story review issues: " + ", ".join(sorted(set(review["errors"]))))
+                            else:
+                                manifest["warnings"].append("Some Director reviews failed. Local selections are marked.")
                         manifest["analysis_warnings"] = manifest["warnings"][warning_start:]
                     if source_link is not None:
                         manifest["source_link"] = source_link

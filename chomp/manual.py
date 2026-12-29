@@ -109,6 +109,8 @@ def render_manual_preview(
         config["source_link"] = source_link
     if requirements:
         config["requirements"] = asdict(requirements)
+        if not requirements.captions and captions_override:
+            config["retain_caption_edits"] = True
     job_id = "manual-" + artifact_key(config)[:24]
     output = output_root / job_id
     manifest = output / "manual_review.json"
@@ -173,9 +175,10 @@ def rerender(
     edit_path: Path, output_root: Path, *, start_s: float | None = None, end_s: float | None = None,
     profile: str | None = None, caption_position: str | None = None, audio_profile: str | None = None,
     layout_plan: Path | None = None, captions_override: Path | None = None,
-    title: str | None = None, burn_hook: bool | None = None,
+    title: str | None = None, burn_hook: bool | None = None, closing_cta: str | None = None,
     sound_cues_path: Path | None = None, facecam_roi=None, gameplay_roi=None, layout: str | None = None, protected_hud_roi=None,
-    streamer_anchor: dict | None = None,
+    streamer_anchor: dict | None = None, captions=None, caption_style=None, accent=None, accent_ms=None,
+    reset_caption_edits: bool = False,
 ) -> dict:
     plan = json.loads(edit_path.read_text(encoding="utf-8-sig"))
     if not isinstance(plan, dict) or plan.get("schema_version") != SCHEMA:
@@ -189,15 +192,33 @@ def rerender(
     same_bounds = (round(start * 1000) == plan["source_start_ms"]
                    and round(end * 1000) == plan["source_end_ms"])
     requirements = ClipControl.parse(plan["requirements"]) if plan.get("requirements") else None
+    saved_cues = plan.get("sound_cues")
+    if requirements:
+        requirements = replace(requirements,
+                               closing_cta=requirements.closing_cta if closing_cta is None else closing_cta,
+                               onscreen_title=requirements.onscreen_title if burn_hook is None else burn_hook,
+                               captions=requirements.captions if captions is None else captions,
+                               caption_style=caption_style or requirements.caption_style,
+                               caption_position=caption_position or requirements.caption_position,
+                               cue=accent or requirements.cue)
+    if accent is not None:
+        from .finishing import effects
+        saved_cues = []
+        if accent!="off":
+            if not requirements or type(accent_ms) is not int or not 0<=accent_ms<round((end-start)*1000)-100:
+                raise ValueError("Choose a sound time inside the revised clip")
+            record = {"candidate":{"anchor_ms":round(start*1000)+accent_ms},"boundary":{}}
+            saved_cues = [asdict(c) for c in effects(output_root,record,requirements,round(start*1000),round(end*1000))]
     if plan.get("subject_tracking") and not same_bounds and layout_plan is None and not (
             requirements and requirements.subject_plan):
         raise ValueError("Run SubjectLock on the new source range or supply a manual layout for revised bounds")
     transcript = Path(plan["transcript_path"]) if plan.get("transcript_path") else None
-    if captions_override is None and plan["caption_timing"] == "editor_supplied":
-        if not same_bounds or not plan.get("captions_path"):
+    retained = plan.get("retained_caption_sha256")
+    if not reset_caption_edits and captions_override is None and (plan["caption_timing"] == "editor_supplied" or retained):
+        if not same_bounds or not (retained or plan.get("captions_path")):
             raise ValueError("Supply corrected clip-local captions when changing the bounds of an edited caption track")
-        captions_override = Path(plan["captions_path"])
-        if digest_file(captions_override) != plan["captions_sha256"]:
+        captions_override = edit_path.with_name("retained-captions.srt") if retained else Path(plan["captions_path"])
+        if not captions_override.is_file() or digest_file(captions_override) != (retained or plan["captions_sha256"]):
             raise ValueError("The reviewed caption file changed. Pass the revised file using --captions.")
     if transcript and (not transcript.is_file() or digest_file(transcript) != plan["transcript_sha256"]):
         if captions_override is None:
@@ -247,11 +268,11 @@ def rerender(
         layout=layout or ("shorts" if plan.get("shorts_style") else "auto"),
         facecam_roi=facecam_roi, gameplay_roi=gameplay_roi,
         streamer_anchor=anchor,
-        title=title if title is not None else plan.get("title"),
+        title=title if title is not None else (plan.get("title") if same_bounds or plan.get("title_source")=="editor" else None),
         title_source="editor" if title is not None else plan.get("title_source"),
         burn_hook=plan.get("burn_hook", False) if burn_hook is None else burn_hook,
         parent_edit=digest_file(edit_path), saved_framing=saved_framing,
-        sound_cues_path=sound_cues_path, saved_sound_cues=plan.get("sound_cues"),
+        sound_cues_path=sound_cues_path, saved_sound_cues=saved_cues,
         source_link=plan.get("source_link"),
         requirements=requirements,
     )

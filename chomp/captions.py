@@ -151,6 +151,29 @@ def _estimated_visible_text(
     return ('… ' if left_cut else '') + middle + (' …' if right_cut else '')
 
 
+def _portrait_phrase(text: str, limit: int = 24) -> str:
+    """Split a short phrase at a pause while keeping common word groups together."""
+    words = text.split()
+    plain = " ".join(words)
+    if _width(plain) <= limit:
+        return plain
+    candidates = []
+    weak = {"a","an","the","my","your","his","our","to","of","in","for","on","and","or","but","with","that"}
+    for i in range(1,len(words)):
+        a,b = " ".join(words[:i])," ".join(words[i:])
+        x,y = _width(a),_width(b)
+        if max(x,y)>limit:
+            continue
+        cost = abs(x-y) + 12*(words[i-1].lower() in weak) + 9*(min(i,len(words)-i)==1)
+        if a.endswith((",",".","!","?")):
+            cost -= 8
+        candidates.append((cost,a,b))
+    if not candidates:
+        return text
+    _,first,last=min(candidates)
+    return first+"\n"+last
+
+
 def _cue_texts(clean: str) -> list[str]:
     lines = _chunks(clean, _LINE_CHARS)
     if len(lines) == 2:
@@ -201,7 +224,13 @@ class CaptionResult:
     warnings: tuple[str, ...]
 
 
-def _word_cues(words: list[TimedWord], start: int, end: int) -> list[tuple[int, int, str]]:
+def _word_text(words: list[TimedWord]) -> str:
+    # ASR may emit a separate word for a contraction or a hyphenated suffix.
+    text = " ".join(w.text for w in words)
+    return re.sub(r"(?<=\w) (?=(?:-\w|['’](?:s|m|re|ve|d|ll|t|all)\b))", "", text, flags=re.I)
+
+
+def _word_cues(words: list[TimedWord], start: int, end: int, *, portrait=False) -> list[tuple[int, int, str]]:
     # Choose phrase breaks together so the last few words aren't left as a
     # flash just because they wouldn't fit in the previous cue.
     costs = [0.] * (len(words) + 1)
@@ -214,11 +243,24 @@ def _word_cues(words: list[TimedWord], start: int, end: int) -> list[tuple[int, 
                 break
             left, right = max(start, words[i].start_ms), min(end, max(w.end_ms for w in words[i:j + 1]))
             span = right - left
-            text = ' '.join(w.text for w in words[i:j + 1])
-            if j > i and (span > 4300 or len(_chunks(text, _LINE_CHARS)) > _LINES_PER_CUE):
+            text = _word_text(words[i:j + 1])
+            if j > i and (span > 4300 or len(_chunks(text, 24 if portrait else _LINE_CHARS)) > _LINES_PER_CUE):
                 break
             cps = _width(text) * 1000 / max(span, 1)
             penalty = max(0., (700 - span) / 350) + max(0., (cps - _TARGET_CPS) / 16)
+            if portrait:
+                # Prefer single thoughts, avoiding rapid one-word flashes.
+                # A comma or a shorter line shouldn't outweigh a readable break.
+                # Cap the extra cost when the entire phrase is unavoidably fast.
+                penalty += min(4., (max(0., cps - _TARGET_CPS) / 2) ** 2)
+                if j + 1 < len(words) and re.match(r"[-'’]\w", words[j + 1].text):
+                    # Keep ASR suffixes such as the second half of y'all attached.
+                    penalty += 10
+                penalty += max(0, _width(text)-34)/12
+                if j+1<len(words) and words[j].text.lower() in ("the","a","an","my","to","of","and","but"):
+                    penalty += 1.5
+                if text.endswith((",",".","!","?")):
+                    penalty -= .25
             cost = 1 + penalty + costs[j + 1]
             if cost <= best:
                 best, next_index[i] = cost, j + 1
@@ -228,7 +270,7 @@ def _word_cues(words: list[TimedWord], start: int, end: int) -> list[tuple[int, 
     while i < len(words):
         group = words[i:next_index[i]]
         a, b = max(start, group[0].start_ms), min(end, max(w.end_ms for w in group))
-        cues.extend(_spans(a, b, _cue_texts(' '.join(w.text for w in group))))
+        cues.extend(_spans(a, b, _cue_texts(_word_text(group))))
         i = next_index[i]
     return cues
 
@@ -261,7 +303,7 @@ def _serialize_overlap(cues: list[tuple[int, int, str]]) -> tuple[list[tuple[int
     return output, overlapping
 
 
-def build_captions(segments: list[TranscriptSegment], start_ms: int, end_ms: int, duration_ms: int) -> CaptionResult:
+def build_captions(segments: list[TranscriptSegment], start_ms: int, end_ms: int, duration_ms: int, *, portrait=False) -> CaptionResult:
     checked_span(start_ms, end_ms, duration_ms)
     cues: list[tuple[int, int, str]] = []
     used_words = used_estimates = False
@@ -279,7 +321,7 @@ def build_captions(segments: list[TranscriptSegment], start_ms: int, end_ms: int
                 warnings.add("Low-confidence words need listening review")
             if any(w.start_ms < begin or w.end_ms > finish for w in visible):
                 warnings.add("A clip boundary intersects a word")
-            cues.extend(_word_cues(visible, begin, finish))
+            cues.extend(_word_cues(visible, begin, finish, portrait=portrait))
             used_words = True
         else:
             if begin != seg.start_ms or finish != seg.end_ms:
@@ -289,6 +331,13 @@ def build_captions(segments: list[TranscriptSegment], start_ms: int, end_ms: int
             used_estimates = True
 
     cues, overlaps = _serialize_overlap(cues)
+    if portrait and not overlaps:
+        for index,(a,b,text) in enumerate(cues):
+            following = cues[index+1][0] if index+1<len(cues) else end_ms
+            # Borrow only unused silence. Never overlap a following spoken phrase.
+            target = max(800, _width(text)*1000//20)
+            hold = max(0,min(300,following-b,target-(b-a),_MAX_HOLD_MS-(b-a)))
+            cues[index]=(a,b+hold,_portrait_phrase(text))
     if overlaps:
         warnings.add("Overlapping dialogue was kept in two-line cues; check timing")
     if any(_width(t) * 1000 > (b - a) * _TARGET_CPS for a, b, t in cues):

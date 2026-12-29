@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from statistics import median
+import re
 from time import perf_counter
 
 from .artifacts import artifact_key
@@ -20,6 +21,55 @@ class Cut:
     method: str
     reason: str
     citations: tuple = ()
+    mood: str = "off"
+    headline: str | None = None
+
+
+LYRICS = "Possible lyrics, verify spoken exchange"
+INTRO = "Check performance intro for a complete exchange"
+LAUNCH = "Performance intro ends on a launch cue. Verify that the payoff is included."
+
+
+def exchange_brief(instructions):
+    if not re.search(r"\b(?:arguments?|confrontations?|disagreements?|interactions?|exchanges?)\b",
+                     instructions or "",re.I):
+        return False
+    return not re.search(r"\b(?:songs?|music|performances?|rap|lyrics?|introductions?)\b",instructions,re.I)
+
+
+def dialogue_risk(text, instructions):
+    """A weak fit for an exchange brief. Keep the option if alternatives run out."""
+    if not exchange_brief(instructions):
+        return None
+    words = set(re.findall(r"[a-z]+",text.lower()))
+    if len(words & {"music","lyrics","verse","chorus","melody","cadence","rap","rhymes","beat"}) >= 2:
+        if re.search(r"\b(?:introduce|welcome|give it up for|up next)\b",text,re.I):
+            if re.search(r"\b(?:let['’]s (?:do it|begin|get started)|take it away|here we go)[!.\s]*$",text,re.I):
+                return LAUNCH
+            return INTRO
+        if len(text.split()) >= 45 and not re.search(r"[?.]",text):
+            return LYRICS
+    return None
+
+
+def dialogue_score(cut, spoken, instructions, speech=()):
+    risk = dialogue_risk(spoken,instructions)
+    # One quality grade is 20 points. Keep every option available for review.
+    penalty = {LYRICS: 21, LAUNCH: 21, INTRO: 10}.get(risk,0)
+    if (speech and exchange_brief(instructions)
+            and not re.search(r"\b(?:visuals?|silent|silence|quiet|pauses?|non[- ]?verbal)\b",instructions,re.I)):
+        # One internal gap dominates the exchange. A visual reaction or missing
+        # ASR is possible, so never reject or trim the interval on this basis.
+        covered = cut.start
+        spans = sorted((max(cut.start,s.start_ms),min(cut.end,s.end_ms)) for s in speech
+                       if s.start_ms < cut.end and s.end_ms > cut.start and s.text.strip())
+        for start, end in spans:
+            gap = start - covered
+            if covered > cut.start and gap > 8000 and gap * 2 > cut.end - cut.start:
+                penalty = max(penalty, 21)
+                break
+            covered = max(covered, end)
+    return replace(cut,value=cut.value-penalty) if penalty else cut
 
 
 def schedule(options, count, overlap=False):
@@ -241,12 +291,19 @@ def reserves(left, right, low, preferred, req):
 def plan(*, source, source_id, duration, cache, transcript, observations, requirements, config,
          provider, tick, weights=None):
     from .batch_vision import scan
+    strict = requirements.mode == "STORY"
+    if strict and requirements.clips and not provider:
+        raise ValueError("Story editing requires a Director model. No draft cuts were substituted.")
     started = perf_counter()
     scope = requirements.source_range(duration)
     states = {"language": {"state": "not_configured"}}
     segments = sorted(split_pauses(contained_speech(transcript, *scope)), key=lambda s: s.start_ms)
     vision = {"frames": []}
-    if requirements.clips:
+    if requirements.dialogue_only:
+        if not segments:
+            raise ValueError("Dialogue review needs speech in this range. Enable transcription or provide a transcript.")
+        states["vision"] = {"state":"disabled_for_dialogue"}
+    elif requirements.clips:
         try:
             vision = scan(source, source_id, scope, cache, tick, weights)
             states["vision"] = {"state": "available", "frames": len(vision["frames"]),
@@ -275,33 +332,64 @@ def plan(*, source, source_id, duration, cache, transcript, observations, requir
         split = sum(s.start_ms < edge < s.end_ms for s in speech for edge in key)
         if split and c.method != "director":
             c = replace(c, value=c.value - split*6)
+        if c.method == "story" and requirements.dialogue_only:
+            spoken = " ".join(s.text for s in speech if c.start <= s.start_ms and s.end_ms <= c.end)
+            c = dialogue_score(c,spoken,requirements.instructions,speech)
         if key not in cuts or c.value > cuts[key].value:
             cuts[key] = c
             return True
         return False
 
-    if requirements.clips:
+    if requirements.clips and not strict:
         for c in local_options(requirements, scope, segments, observations, vision, config.embeddings, states,
                                {s.end_ms for s in transcript}):
             offer(c)
     reasoning = {"state": "local_only"}
     if provider and requirements.clips:
         from .batch_director import direct
-        reasoning = direct(provider, source, scope, segments, vision, requirements, list(cuts.values()), tick, offer)
+        if getattr(provider,"dialogue_cache",None):
+            provider.source_id = source_id
+        initial_hits = getattr(provider,"cache_hits",0)
+        reasoning = direct(provider, source, scope, segments, vision, requirements, list(cuts.values()), tick, offer, embeddings=config.embeddings)
+        reasoning["cache_hits"] = getattr(provider,"cache_hits",0)-initial_hits
     tick("optimizing_boundaries", candidates=len(cuts))
-    chosen = schedule(cuts.values(), requirements.clips, requirements.allow_overlap)
+    options = cuts.values()
+    if strict and requirements.allow_overlap:
+        # Only shared-context edits need explicit beat exclusion. Disjoint
+        # intervals cannot share a cited instant. Keep all their alternatives
+        # for the DP, since the top-scoring one may block a second story.
+        distinct, used = [], set()
+        for cut in sorted(options, key=lambda c: -c.value):
+            beats = {cut.anchor, cut.citations[2][1]}
+            if not used.intersection(beats):
+                distinct.append(cut)
+                used.update(beats)
+        options = distinct
+    chosen = schedule(options, requirements.clips, requirements.allow_overlap)
     records = []
     for cut in chosen:
         evidence, speech = final_evidence(observations, transcript, cut.start, cut.end)
         candidate = Candidate(cut.start, cut.end, cut.anchor, evidence, nearby_text(speech, cut.start, cut.end),
                               ranking_method="batch_" + cut.method, score=round(min(100., max(0., cut.value)), 2),
-                              rationale=cut.reason, missing_context=cut.method != "director")
+                              rationale=cut.reason, missing_context=cut.method not in {"director", "story"})
         candidate.validate(duration)
         records.append((candidate, {"candidate_id": artifact_key([source_id, cut.start, cut.end])[:24],
             "candidate": candidate.to_dict(), "boundary": {"start_ms": cut.start, "end_ms": cut.end,
-            "method": cut.method, "citations": cut.citations}, "judgment": None, "decision": "selected"}))
+            "method": cut.method, "citations": cut.citations, "mood":cut.mood},
+            "judgment": {"title":cut.headline} if cut.headline else None, "decision": "selected"}))
     report = {"schema_version": "chomp-batch/1", "availability": states, "reasoning": reasoning,
               "pool_size": len(cuts), "source_id": source_id, "scope": scope,
               "options": [[c.start, c.end, round(c.value, 2), c.method] for c in cuts.values()],
               "timing": {"batch_seconds": round(perf_counter()-started, 3)}}
+    if strict:
+        # Local frame/utterance labels may change between review packets.
+        # A payoff key tracks identical cited instants, not semantic similarity.
+        selected = {(c.start, c.end) for c in chosen}
+        eligible = {(c.start, c.end) for c in options}
+        report["story_selection"] = [
+            {"interval": [c.start, c.end], "turn_ms": c.anchor, "payoff_ms": c.citations[2][1],
+             "payoff_id": artifact_key([source_id, "payoff", c.citations[2][1]])[:24],
+             "status": "selected" if key in selected else
+                       "shared_beat" if key not in eligible else "not_scheduled"}
+            for key, c in cuts.items()]
     return records, [c for c, _ in records], report

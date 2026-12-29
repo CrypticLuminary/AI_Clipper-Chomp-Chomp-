@@ -49,7 +49,7 @@ class EvolutionConfig:
             raise ValueError("Unknown EVOLUTION profile or disabled component")
         if not 1_000 <= self.min_ms <= self.max_ms <= 60_000:
             raise ValueError("EVOLUTION duration must be 1–60 seconds with minimum no greater than maximum")
-        if not 1 <= self.memory_mb <= 1024 or not 2 <= self.reasoning_calls <= 120 or not 10 <= self.reasoning_seconds <= 3600:
+        if not 1 <= self.memory_mb <= 1024 or not 2 <= self.reasoning_calls <= 600 or not 10 <= self.reasoning_seconds <= 36000:
             raise ValueError("EVOLUTION memory/call/time budgets are out of range")
         if any(value is not None and not 1 <= value <= 12_000 for value in (self.max_frames, self.max_audio_windows)):
             raise ValueError("EVOLUTION frame and audio sample limits must be 1–12000")

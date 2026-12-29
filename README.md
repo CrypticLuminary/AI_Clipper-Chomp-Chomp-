@@ -1,5 +1,9 @@
 # Chomp-Chomp 🐊
 
+## Start Studio
+
+On Windows run **Start-Chomp.cmd**. Read the [Studio guide](docs/batch-editor.md) and [model setup, campaign instructions and validation](docs/studio-validation.md).
+
 ## Agent / task registry (Stage 1)
 
 > **Task and model codenames are project labels, not GitHub identities.** Existing branch authorship cannot be proven from Git commits; unconfirmed entries stay `UNVERIFIED` until the operator confirms them. New agents must self-report their model, app, task ID, branch and PR in a dedicated task manifest.

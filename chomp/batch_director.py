@@ -6,6 +6,7 @@ from math import ceil
 from time import monotonic
 from .batch import Cut
 from .batch_vision import sheet
+from .visual_evidence import trial_options
 
 FIELDS = {k: {"type": "string"} for k in ("setup", "turn", "payoff", "end", "reason")}
 FIELDS["quality"] = {"type": "integer", "minimum": 1, "maximum": 5}
@@ -53,29 +54,91 @@ def parse(row, evidence, central, limits, req):
                tuple((key, *evidence[key]) for key in ids))
 
 
-def direct(provider, source, scope, segments, vision, req, cuts, tick, offer):
+def dialogue_priority(segments, req, root, left, width, n):
+    """Route limited review slots using speech. Only the Director may approve an edit."""
+    # Keep timing directions out of semantic retrieval. The reviewer still gets
+    # the entire brief, including opening timing and editorial guidance.
+    import re
+    subject = re.sub(r"(?:Establish the hook within \d+ seconds while keeping the setup and payoff\.|"
+                     r"Build up the opening over \d+ to \d+ seconds\.)", "", req.instructions).strip()
+    queries = [q for q in (*req.preferred_topics, subject) if q]
+    if not queries or not root or not segments:
+        return {}, {"method":"regional_midpoints"}
+    from .evolution_memory import MiniLM
+    windows = {}
+    for s in segments:
+        if not req.permits_text(s.text):
+            continue
+        # Aggregate nearby turns so a reply can disambiguate its question.
+        scene, at = divmod(s.start_ms-left,width)
+        if 0 <= scene < n:
+            for slot in (at//8000, at//8000-1):
+                if slot>=0:
+                    windows.setdefault((scene,slot),[]).append(s.text)
+    blocks = [(key," ".join(lines)) for key,lines in windows.items() if len(" ".join(lines).split())>=6]
+    if not blocks:
+        return {}, {"method":"regional_midpoints"}
+    try:
+        model = MiniLM(root,8)
+        focus = model.encode(queries)
+        values = model.encode([text for _,text in blocks]) @ focus.T
+    except (ImportError,OSError,ValueError,RuntimeError) as exc:
+        return {}, {"method":"regional_midpoints","reason":str(exc)[:200]}
+    best = {}
+    for ((i,slot),_), sims in zip(blocks,values):
+        score = float(max(sims))
+        if score>0 and score>best.get(i,(0,None))[0]:
+            best[i] = (score,left+i*width+slot*8000)
+    return {i:v[0] for i,v in best.items()}, {
+        "method":"dialogue_similarity","model":model.fingerprint,"blocks":len(blocks),
+        "matches":[{"scene":i+1,"at_ms":at,"similarity":round(score,4)} for i,(score,at) in sorted(best.items())]}
+
+
+def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *, embeddings=None):
     left, right = scope
-    width = 90000
+    width = 45000 if req.dialogue_only and right-left>90000 else 90000
     n = ceil((right-left)/width)
     # Cover the full timeline when affordable. Otherwise take one promising scene per region.
     score = [0.] * n
     for c in cuts:
         i = (c.anchor-left)//width
         score[i] = max(score[i], c.value)
-    k = min(n, req.calls)
+    strict = req.mode == "STORY"
+    k = min(n, req.calls // 2 if strict else req.calls)
     scenes = [max(range(i*n//k, (i+1)*n//k), key=score.__getitem__) for i in range(k)]
-    report = {"provider": provider.fingerprint, "scenes": n, "packets": [], "errors": [], "accepted": 0}
+    routing = {"method":"all_scenes"}
+    if strict:
+        # Keep the same number of regional slots. Missing evidence falls back to the midpoint.
+        if k < n:
+            scores, routing = dialogue_priority(segments,req,embeddings,left,width,n)
+            scenes = []
+            for i in range(k):
+                middle = ((2*i+1)*n-1)//(2*k)
+                candidates = range(i*n//k,(i+1)*n//k)
+                scenes.append(max(candidates,key=lambda j:(scores.get(j,0),-abs(j-middle))))
+            if scores:
+                scenes.sort(key=lambda j:-scores.get(j,0))
+        # A scene with no nominations saves a call. Spend it on an unvisited region.
+        planned = set(scenes)
+        scenes.extend(i for i in range(n) if i not in planned)
+    report = {"routing":routing, "provider": provider.fingerprint, "scenes": n, "calls": 0, "packets": [], "errors": [], "accepted": 0}
     deadline = monotonic() + req.reasoning_seconds
     frames_by_time = sorted(vision["frames"], key=lambda f: -(f[1]+30*f[2]))
     interruptions = []
     if vision.get("detector"):
         from .yolox import disruptions
         interruptions = sorted(disruptions([(r[0], r[3]) for r in vision["frames"]]), key=lambda r: -r[2])
-    for i in scenes:
+    for pos, i in enumerate(scenes):
+        if strict and report["calls"] + 2 > req.calls:
+            break
+        if strict and any(e in {"provider_error", "provider_unavailable", "quota_blocked",
+                                "model_unavailable", "timeout"} for e in report["errors"]):
+            break
         if monotonic() >= deadline:
             report["errors"].append("time_budget")
             break
-        tick("reviewing_scenes", investigated=len(report["packets"]), candidates=len(scenes))
+        tick("reviewing_scenes", investigated=len(report["packets"]), scene_number=i+1, scenes_total=n,
+             scenes_reviewed=sum("events" in packet for packet in report["packets"]) if strict else None)
         a = left + i*width
         central = (a, min(a+width, right))
         lo, hi = max(left, a-req.bounds[1]), min(right, central[1]+req.bounds[1])
@@ -94,6 +157,7 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer):
                 times.extend(max(lo, min(hi-1, t+d)) for d in (-250, 0, 250))
                 if len(strongest) == 2:
                     break
+        track_times = strongest.copy()
         for t, _, _, _ in frames_by_time:
             if central[0] <= t < central[1] and all(abs(t-u) >= 4500 for u in strongest):
                 strongest.append(t)
@@ -106,24 +170,125 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer):
             images = []
             frames = {}
             if vision["frames"]:
-                frames, images = sheet(source, times, hi)
+                if strict and getattr(provider, "timeline", False):
+                    # Preserve several dense bursts and the whole scene on a bounded context.
+                    sample_count = min(18,max(8,(hi-lo)//2500))
+                    overview = {lo + j*(hi-lo)//sample_count for j in range(sample_count)}
+                    bursts = {max(lo,min(hi-1,t+d)) for t in track_times for d in (-1500,-750,-500,500,1500)}
+                    bursts.update(max(lo,min(hi-1,t+d)) for t in strongest for d in (-250,0,250))
+                    frames, images = sheet(source, overview | bursts, hi, individual=True,
+                                           **trial_options(req, strongest, bursts))
+                else:
+                    frames, images = sheet(source, times, hi)
+                if hasattr(frames, "trace"):
+                    packet["visual"] = frames.trace
             evidence = {**frames, **{k: v[:2] for k, v in speech.items()}}
             packet["evidence"] = evidence
-            if len(evidence) < 2:
+            if len(evidence) < 2 or (strict and not any(central[0] <= v[0] < central[1] for v in evidence.values())):
                 packet["status"] = "insufficient_evidence"
                 continue
             data = {"central": central, "duration_bounds": req.bounds, "preferred": req.preferred,
                     "preferences": req.instructions, "topics": req.preferred_topics, "exclude": req.excluded_topics,
                     "speech": speech, "frames": frames}
-            prompt = PROMPT + json.dumps(data, ensure_ascii=False)
+            if strict and track_times and frames:
+                data["inspect_sequences"] = [
+                    [k for k,span in frames.items() if abs(span[0]-stamp)<=1600] for stamp in track_times]
+                data["inspection_task"] = ("Follow the same subject in each sequence before, during and after "
+                    "a tracker interruption. Inspect orientation, contact, displacement and recovery. "
+                    "A tracker can fail. Require visible evidence. If something actually happens, "
+                    "nominate the decisive frame, not the aftermath. Ignore overlay counters.")
+            from .story import SPOT, SPOTS, nominate, review
+            instruction = SPOT if strict else PROMPT
+            if req.dialogue_only:
+                instruction += ("Evidence is transcript only. Look for a specific reversal, confession, conflict or "
+                                "surprising reply in a complete exchange. Never infer a gesture or expression. "
+                                "Only nominate T IDs from central. Prefer a line with a clear lead-in and resolution. ")
+            # Details belong to this pass only. Review remaps all F IDs independently.
+            detail = packet.get("visual", {}).get("detail")
+            prompt = instruction + json.dumps({**data, "detail": detail} if detail else data, ensure_ascii=False)
             if monotonic() >= deadline:
                 report["errors"].append("time_budget")
                 break
-            answer = provider.complete_structured_frames(prompt, SCHEMA, images, timeout=deadline-monotonic())
-            packet.update(status=answer.status, usage=answer.usage)
-            if answer.status != "response_received" or not isinstance(answer.decision, dict):
-                report["errors"].append(answer.status)
-                if answer.status in {"provider_unavailable", "model_unavailable", "quota_blocked", "provider_error"}:
+            auto = strict and hasattr(provider,"promote")
+            if auto and req.calls-report["calls"]<4:
+                provider.promote("Limited call budget")
+            while True:
+                before = report["accepted"]
+                error_mark = len(report["errors"])
+                report["calls"] += 1
+                answer = provider.complete_structured_frames(prompt, SPOTS if strict else SCHEMA, images,
+                                                             timeout=max(.01,deadline-monotonic()))
+                packet.update(status=answer.status, usage=answer.usage)
+                if auto:
+                    packet["model"] = provider.size
+                if answer.status != "response_received" or not isinstance(answer.decision, dict):
+                    report["errors"].append("invalid_response" if answer.status == "response_received" else answer.status)
+                elif strict:
+                    try:
+                        packet["events"] = nominate(answer.decision,evidence,central,report["errors"])
+                        if packet["events"]:
+                            review(provider,source,data,vision,segments,req,packet,report,deadline,tick,offer)
+                    except (KeyError, ValueError, TypeError) as exc:
+                        report["errors"].append(type(exc).__name__)
+                short = (pos+1 == len(scenes) and report["accepted"] < req.clips)
+                reason = "No verified 4B story" if report["accepted"]==before else "4B below requested count"
+                if (not auto or (report["accepted"]>before and not short) or report["calls"]+2>req.calls
+                        or monotonic()>=deadline or not provider.promote(reason)):
+                    break
+                # Preserve the failed pass as an audit trail, with one scene counted once.
+                attempt = dict(packet)
+                attempt["errors"] = report["errors"][error_mark:]
+                del report["errors"][error_mark:]
+                packet.clear()
+                packet.update(central=central,range=[lo,hi],evidence=evidence,first_attempt=attempt)
+                if "visual" in attempt:
+                    packet["visual"] = attempt["visual"]
+            if strict:
+                # A mismatched payoff can belong to a different nomination. Require
+                # another independent decision, never silently switch events.
+                choices = packet.get("choices", [])
+                if (req.dialogue_only and (pos+1==len(scenes) or req.calls-report["calls"]==1)
+                        and report["accepted"]==before
+                        and len(choices)==1 and report["calls"]<req.calls and monotonic()<deadline
+                        and report["errors"][error_mark:]==["invalid_cut"]):
+                    payoff = choices[0].get("payoff")
+                    if (any(r["status"]=="missing_or_unordered_beats" for r in packet["outcomes"].values())
+                            and any(v[-1]==payoff for v in packet["windows"].values())):
+                        attempt = dict(packet,errors=report["errors"][error_mark:])
+                        del report["errors"][error_mark:]
+                        packet.clear()
+                        packet.update(central=central,range=[lo,hi],evidence=evidence,events=attempt["events"],
+                                      first_attempt=attempt,recheck_end=payoff)
+                        try:
+                            review(provider,source,data,vision,segments,req,packet,report,deadline,tick,offer)
+                        except (KeyError,ValueError,TypeError) as exc:
+                            report["errors"].append(type(exc).__name__)
+                # A visual scout can miss a complete conversation. Spend surplus
+                # calls only after the last planned scene, never displacing another.
+                if (pos+1==len(scenes) and report["accepted"]<req.clips and report["accepted"]==before
+                        and frames and len(speech)>=4 and getattr(provider,"timeline",False)
+                        and req.calls-report["calls"]>=2 and monotonic()<deadline
+                        and answer.status=="response_received"
+                        and not any(e.get("turn_id") in speech for e in packet.get("events",{}).values())
+                        and any(central[0]<=x[0]<central[1] for x in speech.values())):
+                    dialogue = {**data,"frames":{}}
+                    dialogue.pop("inspection_task",None)
+                    dialogue.pop("inspect_sequences",None)
+                    evidence = {k:v[:2] for k,v in speech.items()}
+                    retry = packet["dialogue_retry"] = {"range":[lo,hi],"evidence":evidence}
+                    prompt = SPOT+"Consider only the spoken exchange. Find a reversal or revealing reply. "+json.dumps(dialogue,ensure_ascii=False)
+                    report["calls"] += 1
+                    alt = provider.complete_structured_frames(prompt,SPOTS,[],timeout=max(.01,deadline-monotonic()))
+                    retry.update(status=alt.status,usage=alt.usage)
+                    if alt.status=="response_received":
+                        retry["events"] = nominate(alt.decision,evidence,central,report["errors"])
+                        if retry["events"]:
+                            review(provider,source,dialogue,{"frames":[]},segments,req,retry,report,deadline,tick,offer)
+                    else:
+                        report["errors"].append(alt.status)
+                continue
+            if answer.status != "response_received" or not isinstance(answer.decision,dict):
+                if answer.status in {"provider_unavailable","model_unavailable","quota_blocked","provider_error"}:
                     break
                 continue
             rows = answer.decision.get("stories")
@@ -138,5 +303,10 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer):
         except InterruptedError:
             raise
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            if getattr(provider, "size", None) == "9b" and getattr(provider, "current", False) is None:
+                raise ValueError(f"Could not start the 9B editor: {exc}") from exc
             report["errors"].append(type(exc).__name__)
+    if hasattr(provider,"promote"):
+        report["editor_model"] = provider.size
+        report["switches"] = list(provider.history)
     return report

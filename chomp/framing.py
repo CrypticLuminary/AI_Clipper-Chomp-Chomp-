@@ -330,6 +330,48 @@ def _sample_facecam(source: Path, start_ms: int, end_ms: int, model: Path | None
     return _compose_sampled(start_ms, end_ms, boxes, frames, source_size, detector_name)
 
 
+def recurring_panel(source, start, end, model=None):
+    """Recover a stable corner face when a chroma-key overlay has no panel border."""
+    model = model or Path(__file__).with_name("assets")/"face_detection_yunet_2023mar.onnx"
+    if not model.is_file():
+        return None
+    try:
+        sample = _sample_facecam(source,start,end,model)
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return None
+    if sample.layout=="facecam-gameplay" and sample.facecam_roi:
+        roi = sample.facecam_roi
+    else:
+        seen = [s for s in sample.segments if s.layout=="facecam-gameplay" and s.facecam_roi]
+        if not seen or sum(s.end_ms-s.start_ms for s in seen) < .70*(end-start):
+            return None
+        x,y,w,h = max(seen,key=lambda s:s.end_ms-s.start_ms).facecam_roi
+        for s in sample.segments:
+            if s.layout!="facecam-gameplay" and s.end_ms-s.start_ms>1300:
+                return None
+        for s in seen:
+            a,b,c,d = s.facecam_roi
+            shared = max(0,min(x+w,a+c)-max(x,a))*max(0,min(y+h,b+d)-max(y,b))
+            if shared < .50*max(w*h,c*d):
+                return None
+        roi = x,y,w,h
+    from .reframe import CAMERA_FRACTION, oriented_size
+    from .media import probe
+    video = next(s for s in probe(source)["streams"] if s["codec_type"]=="video")
+    width,height = oriented_size(video)
+    if width<=height:
+        return None
+    game_width = min(width, round(height * (9 / 16) / (1 - CAMERA_FRACTION) / 2) * 2)
+    game = (round((width - game_width) / 4) * 2, 0, game_width, height)
+    # Both compositors can fit the camera with padding. Widening its source crop
+    # to fill the slot copies neighboring gameplay or chat into the camera view.
+    return FramingPlan("facecam-gameplay",roi,
+        {**(sample.detection or {}),"method":"recurring_edge_face"},
+        (LayoutSegment(start,end,"facecam-gameplay",roi,game,fit_facecam=True,preserve_gameplay=False,
+                       camera_fraction=CAMERA_FRACTION,camera_slot="top"),),
+        ("A recurring edge face suggests a streamer overlay. Verify the split and action crop.",))
+
+
 def plan_framing(
     source: Path, start_ms: int, end_ms: int, layout: str,
     facecam_roi: Rectangle | None, facecam_model: Path | None = None,

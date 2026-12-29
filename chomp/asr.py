@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import cached_property
+import json
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -131,15 +132,49 @@ class LocalTranscriber:
         return rows
 
     def cached(self, cache: Path, media: Path, source_id: str, duration_ms: int, audio_stream: int,
-               *, start_ms: int = 0, end_ms: int | None = None, words: bool = False):
+               *, start_ms: int = 0, end_ms: int | None = None, words: bool = False, progress=None):
         end_ms = duration_ms if end_ms is None else end_ms
         provenance = {"source_id": source_id, "audio_stream": audio_stream, "range_ms": [start_ms, end_ms],
                       "word_timestamps": words, "asr": self.fingerprint}
+        # Persist bounded, overlapping speech windows independently so an interrupted
+        # long VOD resumes with its last unfinished section. Keep the original audio clock.
+        if end_ms-start_ms > _CHUNK_MS:
+            provenance["window_ms"] = _CHUNK_MS//2
+            provenance["overlap_ms"] = _OVERLAP_MS
         key = artifact_key(provenance)
         path = cache / "transcripts" / (key + ".json")
         with artifact_lock(cache / "locks" / (key + ".lock"), timeout=600):
             self.last_cache_hit = path.is_file()
             if not self.last_cache_hit:
-                segments = self.transcribe(media, start_ms, end_ms, audio_stream, words=words)
+                if "window_ms" in provenance:
+                    segments = self._resume(cache, media, duration_ms, provenance, progress)
+                    self.last_cache_hit = False
+                else:
+                    segments = self.transcribe(media, start_ms, end_ms, audio_stream, words=words)
                 write_json(path, {"provenance": provenance, "segments": segments})
             return read_transcript(path, duration_ms), path
+
+
+    def _resume(self, cache, media, duration_ms, provenance, progress):
+        start, end = provenance["range_ms"]
+        size = provenance["window_ms"]
+        merged = []
+        for left in range(start,end,size):
+            right = min(left+size,end)
+            interval = [max(start,left-_OVERLAP_MS),min(end,right+_OVERLAP_MS)]
+            _, path = self.cached(cache,media,provenance["source_id"],duration_ms,
+                                  provenance["audio_stream"],start_ms=interval[0],end_ms=interval[1],
+                                  words=provenance["word_timestamps"])
+            chunk = json.loads(path.read_text(encoding="utf-8"))
+            expected = {k:v for k,v in provenance.items() if k not in ("window_ms","overlap_ms")}
+            if chunk["provenance"] != dict(expected,range_ms=interval):
+                raise ValueError("Cached transcript section belongs to a different source or range")
+            for row in chunk["segments"]:
+                if not left <= (row["start_ms"]+row["end_ms"])//2 < right:
+                    continue
+                if merged and row["start_ms"] < merged[-1]["end_ms"] and row["text"] == merged[-1]["text"]:
+                    continue
+                merged.append(row)
+            if progress is not None:
+                progress(right - start, end - start)
+        return merged
