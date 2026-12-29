@@ -17,7 +17,7 @@
   </header>
   <main>
     <div class="hero">
-      <div><h1>Make clips</h1><p>Choose a recording, set the cut, and review playable previews.</p></div>
+      <div><h1>Make clips</h1><p>Choose the moments to keep, adjust the framing, and download your clips.</p></div>
       <a class="aux-link" href="#activity">View job history</a>
     </div>
 
@@ -35,6 +35,8 @@
             <div class="inline"><input id="source-url" type="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off"><button type="button" id="inspect-button" class="secondary">Inspect</button></div>
             <div id="source-info" class="source-info" hidden></div>
             <div id="recording-fields">
+              <p class="hint" id="import-hint">Paste a completed YouTube link to import with yt-dlp, or choose a file below. Only import videos you have permission to download.</p>
+              <label class="check"><input id="transcribe" type="checkbox" checked> Analyze speech with local Whisper. Turn off for a faster visual and audio pass.</label>
               <label class="file-area" for="video-file"><span class="file-glyph" aria-hidden="true">+</span><span><strong>Choose a local recording</strong><small id="video-name">MP4, MOV, MKV, WebM or TS</small></span></label>
               <input id="video-file" class="sr" type="file" accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
               <details><summary>Other media and transcript options</summary>
@@ -59,8 +61,10 @@
             <select id="preset" aria-label="Apply a preset"><option value="">Presets</option><option value="shorts">Shorts</option><option value="story">Story</option><option value="landscape">Landscape</option></select>
           </div>
           <div class="panel-body specs">
-            <div class="grid-two"><div><label for="clip-count">Clip count</label><input id="clip-count" type="number" min="1" max="20" value="3" required></div>
-              <div><label for="count-mode">Count mode</label><select id="count-mode"><option value="UP_TO">Up to</option><option value="TARGET">Target</option></select></div></div>
+            <div class="grid-two"><div><label for="clip-count">Clip count</label><input id="clip-count" type="number" min="1" max="100" value="5" required></div>
+              <div><label for="count-mode">Count mode</label><select id="count-mode"><option value="EXACT">Exact batch</option><option value="UP_TO">Up to</option><option value="TARGET">Quality target</option></select></div></div>
+            <p id="count-hint" class="hint" aria-live="polite"></p>
+            <label class="check"><input id="overlap" type="checkbox"> Allow nearby clips to share footage</label>
             <div class="grid-three">
               <div><label for="duration-min">Min seconds</label><input id="duration-min" type="number" min="1" max="60" step=".001" value="6" required></div>
               <div><label for="duration-max">Max seconds</label><input id="duration-max" type="number" min="1" max="60" step=".001" value="45" required></div>
@@ -73,8 +77,10 @@
               <div><label for="audio">Audio</label><select id="audio"><option value="original">Original levels</option><option value="balanced">Normalize</option></select></div>
             </div>
             <label class="check"><input type="checkbox" id="captions" checked> Burn in captions</label>
-            <label for="instructions">Editorial instructions</label><textarea id="instructions" rows="2" maxlength="4000" placeholder="Favor the setup and payoff of each story."></textarea>
-            <details><summary>Advanced processing</summary>
+            <label for="instructions">Moment preferences <small>MiniLM or Codex</small></label><textarea id="instructions" rows="2" maxlength="4000" placeholder="Favor the setup and payoff of each story."></textarea>
+            <details><summary>AI editor and processing options</summary>
+              <p class="hint" id="model-status"></p>
+              <label class="check"><input id="yolox" type="checkbox"> Scan objects twice a second with YOLOX. This can take hours on long VODs.</label>
               <div class="grid-two">
                 <div><label for="campaign-min">Campaign min seconds</label><input id="campaign-min" type="number" min="1" max="60" value="1"></div>
                 <div><label for="campaign-max">Campaign max seconds</label><input id="campaign-max" type="number" min="1" max="60" value="60"></div>
@@ -87,8 +93,8 @@
               </div>
               <label for="preset-name">Save these requirements</label>
               <div class="inline"><input id="preset-name" maxlength="40" placeholder="Preset name"><button id="save-preset" type="button" class="secondary">Save preset</button></div>
-              <label for="provider-model">Director model</label><input id="provider-model" placeholder="Optional installed Codex provider">
-              <label class="check"><input id="provider-confirmed" type="checkbox"> Allow the named provider to inspect bounded source evidence.</label>
+              <label for="provider-model">Director model</label><input id="provider-model" placeholder="Optional Codex CLI model name">
+              <label class="check"><input id="provider-confirmed" type="checkbox"> Send sampled frames and dialogue to the named Codex model for story selection. Uses your signed-in CLI allowance.</label>
             </details>
           </div>
         </section>
@@ -108,7 +114,7 @@
       </section>
       <section class="panel results" id="results" aria-labelledby="results-heading">
         <div class="panel-head"><div><h2 id="results-heading">Results</h2><p>Play, trim, and review your exports.</p></div><a id="download-all" class="secondary" hidden>Download ZIP</a></div>
-        <div class="panel-body"><p id="result-note">Clips will appear here after rendering.</p><div id="clip-list" class="clip-list"></div></div>
+        <div class="panel-body"><p id="result-note">Clips will appear here after rendering.</p><div class="inline" id="result-tools" hidden><label for="clip-sort">Order</label><select id="clip-sort"><option value="rank">Rank</option><option value="time">Source time</option></select><label for="clip-filter">Show</label><select id="clip-filter"><option value="all">All</option><option value="model">Model picks</option><option value="other">Other cuts</option></select></div><div id="clip-list" class="clip-list"></div></div>
       </section>
     </div>
   </main>

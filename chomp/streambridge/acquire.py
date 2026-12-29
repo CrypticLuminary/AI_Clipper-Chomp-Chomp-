@@ -223,22 +223,24 @@ def _cache_file(root: Path, key: str) -> Path:
 
 
 def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
-            media_file: Path | None = None, media_url: str | None = None, twitch_download: bool = False,
+            media_file: Path | None = None, media_url: str | None = None, twitch_download: bool = False, youtube_download: bool = False,
             portrait: bool = False, expected_sha256: str | None = None, limits: Limits = Limits(),
             job_id: str | None = None, progress=lambda state: None, youtube=None, twitch=None, opener=open_media) -> Acquired:
     assert_permission(rights_ref, confirmed)
-    if sum((media_file is not None, media_url is not None, twitch_download)) > 1 or (portrait and not twitch_download):
+    if sum((media_file is not None, media_url is not None, twitch_download, youtube_download)) > 1 or (portrait and not twitch_download):
         raise BridgeError("invalid_acquisition", "Choose one acquisition method. Portrait requires a Twitch clip download.")
     if expected_sha256:
         expected_sha256 = expected_sha256.lower()
         if not SHA.fullmatch(expected_sha256):
             raise BridgeError("integrity_error", "Supply a 64-character hexadecimal SHA-256 digest.")
     source = resolve(value, kind="creator_https" if media_url == value else "source")
-    if source.platform in {"youtube", "twitch"} and media_file is None and not media_url and not twitch_download:
+    if youtube_download and source.platform != "youtube":
+        raise BridgeError("invalid_source", "YouTube import requires one YouTube link.")
+    if not youtube_download and source.platform in {"youtube", "twitch"} and media_file is None and not media_url and not twitch_download:
         raise BridgeError("media_unavailable", "Attach a creator original or authorized HTTPS media. For live capture, use chomp live start.")
     if source.platform == "local" and (media_file or media_url or twitch_download):
         raise BridgeError("invalid_acquisition", "The local source already identifies its recording.")
-    method = ("twitch_clip_download" if twitch_download else "creator_file" if media_file else
+    method = ("youtube_download" if youtube_download else "twitch_clip_download" if twitch_download else "creator_file" if media_file else
               "creator_https" if media_url or source.platform == "creator" else "local_file")
     url = media_url or (value if source.platform == "creator" else None)
     if url:
@@ -274,7 +276,7 @@ def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
                 url = (twitch or Twitch.from_env()).download(source, portrait=portrait)
                 media_target(url, native=True)
             key = artifact_key(["acquisition/1", source.platform, source.source_id, method, portrait,
-                                expected_sha256, sha256(url.encode()).hexdigest() if not twitch_download else None])
+                                expected_sha256, sha256(url.encode()).hexdigest() if not (twitch_download or youtube_download) else None])
             receipt = jobs.root / "receipts" / f"{key}.json"
             with artifact_lock(jobs.root / "locks" / f"{key}.lock", timeout=5):
                 jobs.check_cancel(state["job_id"])
@@ -292,9 +294,18 @@ def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
                         pass
                 if result is None:
                     with staged_file(jobs.root / "transfers" / "recording.part") as pending:
-                        actual, _ = transfer(url, pending, limits, native=twitch_download, expected=expected_sha256,
-                                             progress=lambda n, total: update(bytes_received=n, bytes_total=total),
-                                             cancel=lambda: jobs.check_cancel(state["job_id"]), opener=opener)
+                        def notify(n, total):
+                            update(bytes_received=n, bytes_total=total)
+
+                        def cancel():
+                            jobs.check_cancel(state["job_id"])
+
+                        if youtube_download:
+                            from .youtube import download
+                            actual = download(source, pending, limits, expected_sha256, notify, cancel)
+                        else:
+                            actual, _ = transfer(url, pending, limits, native=twitch_download, expected=expected_sha256,
+                                                 progress=notify, cancel=cancel, opener=opener)
                         data = verify_local(pending, remote=True)
                         jobs.check_cancel(state["job_id"])
                         path = _cache_file(jobs.root, actual)

@@ -132,10 +132,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--asr-device", choices=["cpu", "cuda"], default="cpu")
     p.add_argument("--language", help="optional Whisper language code")
     p.add_argument("--min-score", type=float, default=45)
-    p.add_argument("--max-clips", type=int, choices=range(MAX_CLIPS + 1), default=3)
+    count = p.add_mutually_exclusive_group()
+    count.add_argument("--max-clips", type=int, choices=range(MAX_CLIPS + 1), default=3, metavar="N")
+    count.add_argument("--clips", type=int, choices=range(1, MAX_CLIPS + 1), metavar="N",
+                       help="render an exact batch of 1-100 review cuts from a completed recording")
     p.add_argument("--proposals-per-hour", type=int, default=40)
     p.add_argument("--requirements", type=Path, help="shared ClipControl JSON settings")
-    p.add_argument("--count-mode", choices=("TARGET", "UP_TO"))
+    p.add_argument("--count-mode", choices=("EXACT", "TARGET", "UP_TO"))
+    p.add_argument("--allow-overlap", action="store_true")
+    p.add_argument("--yolox", action="store_true", help="Use CHOMP_YOLOX object evidence in EXACT mode")
     p.add_argument("--semantic-model", help="optional installed local Ollama GGUF model")
     p.add_argument("--semantic-port", type=int, default=11434)
     p.add_argument("--semantic-budget", type=int, default=12, help="max candidate judgments per VOD")
@@ -162,17 +167,36 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--render", action="store_true", help="render MP4s for review")
     _render_options(p)
     args = p.parse_args(argv)
+    if args.clips is not None:
+        if args.start is not None or args.count_mode not in {None, "EXACT"}:
+            p.error("--clips is for automatic EXACT batches only")
+        args.max_clips, args.count_mode, args.render = args.clips, "EXACT", True
     requirements = None
     try:
         values = json.loads(args.requirements.read_text(encoding="utf-8-sig")) if args.requirements else None
-        if args.count_mode:
-            values = {**(values if values is not None else {"clips": args.max_clips, "engine": args.engine,
+        if args.count_mode or args.allow_overlap or args.yolox:
+            values = {**(values if values is not None else {"clips": args.max_clips, "engine": "evolution" if args.count_mode == "EXACT" else args.engine,
                 "min_ms": args.evolution_min_ms, "max_ms": args.evolution_max_ms, "layout": args.layout,
                 "audio_stream": args.audio_stream, "hardware": args.hardware_profile,
-                "resolution": 1080 if args.profile == "final" else 540}), "mode": args.count_mode}
+                "resolution": 1080 if args.profile == "final" else 540}), "mode": args.count_mode or (values or {}).get("mode", "EXACT")}
+            if args.clips is not None:
+                values["clips"] = args.clips
+            if args.allow_overlap:
+                values["allow_overlap"] = True
+            if args.yolox:
+                values["use_yolox"] = True
+            if not args.requirements:
+                values["audio_profile"] = args.audio_profile
+                values["caption_position"] = args.caption_position
+                if args.facecam_roi:
+                    values["facecam_roi"] = tuple(int(k) for k in args.facecam_roi.split(","))
+                if args.gameplay_roi:
+                    values["gameplay_roi"] = tuple(int(k) for k in args.gameplay_roi.split(","))
+                values["reasoning_calls"] = args.evolution_reasoning_calls
+                values["reasoning_seconds"] = args.evolution_reasoning_seconds
         if values is not None:
             requirements = ClipControl.parse(values)
-            args.engine = requirements.engine
+            args.engine = "evolution" if requirements.mode == "EXACT" else requirements.engine
     except (ValueError, TypeError, OSError) as exc:
         p.error(str(exc))
     if not args.acknowledge_permission:
@@ -193,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
         p.error("Transcript, chat, speaker and layout sidecars apply to one input at a time")
 
     if len(args.input) > 1 and any((args.media_file, args.media_url, args.media_url_env,
-                                    args.twitch_download, args.acquired_job, args.portrait, args.sha256)):
+                                    args.youtube_download, args.twitch_download, args.acquired_job, args.portrait, args.sha256)):
         p.error("Attached media applies to one source at a time")
 
     def parse_roi(value: str | None, name: str) -> tuple[int, int, int, int] | None:
@@ -309,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
         if result.get("engine") == "evolution" and result.get("analysis_status") == "partial":
             failures += 1
         _print({"job_id": result["job_id"], "source": safe_source, "candidates": result["candidate_count"],
+                "analysis_warnings": result.get("analysis_warnings", []),
                 "review_clips": result["selected_for_review"], "review_page": result["review_page"],
                 "candidate_ledger": result["candidate_ledger"], "reused_job": result.get("reused_job", False),
                 "review_queue": str(args.output.resolve() / result["job_id"] / "review_queue.json"),

@@ -261,7 +261,7 @@ def create_clip(
             measured_duration = probe(mp4)["duration_ms"]
             lo, hi = requirements.bounds
             # The source interval is exact. Allow only normal frame/AAC mux quantization.
-            if not lo - 100 <= measured_duration <= hi + 100:
+            if abs(measured_duration - (end_ms-start_ms)) > 100 or not lo - 100 <= measured_duration <= hi + 100:
                 raise RuntimeError("The encoded clip duration exceeds the requested tolerance")
         measured = exported_audio_level(mp4)
         mean = measured if math.isfinite(measured) else None

@@ -57,6 +57,7 @@ def media_options(parser, *, job=False):
     _storage(parser)
     parser.add_argument("--media-file", type=Path, help="creator-provided local recording aligned to the source")
     _url_options(parser, "media-url", "creator-provided HTTPS recording")
+    parser.add_argument("--youtube-download", action="store_true", help="import one permitted completed YouTube video")
     parser.add_argument("--twitch-download", action="store_true", help="use the authorized Helix clip download")
     parser.add_argument("--portrait", action="store_true", help="request Twitch's portrait file")
     parser.add_argument("--sha256", help="expected recording digest")
@@ -68,13 +69,13 @@ def media_options(parser, *, job=False):
 
 
 def prepare_input(value, args):
-    attached = any((args.media_file, args.media_url, args.media_url_env, args.twitch_download, args.acquired_job,
+    attached = any((args.media_file, args.media_url, args.media_url_env, args.youtube_download, args.twitch_download, args.acquired_job,
                     args.portrait, args.sha256))
     # Preserve local command behavior and job IDs when no source acquisition was requested.
     if not attached and not looks_remote(value):
         return Path(value), None
     if args.acquired_job:
-        if any((args.media_file, args.media_url, args.media_url_env, args.twitch_download, args.portrait, args.sha256)):
+        if any((args.media_file, args.media_url, args.media_url_env, args.youtube_download, args.twitch_download, args.portrait, args.sha256)):
             raise BridgeError("invalid_acquisition", "Choose a completed acquisition job or new media.")
         src = resolve(value)
         if src.platform == "local":
@@ -83,7 +84,7 @@ def prepare_input(value, args):
                           confirmed=args.acknowledge_permission)
     else:
         acquired = acquire(value, args.source_store, rights_ref=args.rights_ref, confirmed=args.acknowledge_permission,
-                           media_file=args.media_file, media_url=_url(args, "media_url"), twitch_download=args.twitch_download,
+                           media_file=args.media_file, media_url=_url(args, "media_url"), youtube_download=args.youtube_download, twitch_download=args.twitch_download,
                            portrait=args.portrait, expected_sha256=args.sha256,
                            limits=Limits(max_bytes=args.max_download_mib * 1024**2), progress=_progress)
     return acquired.path, acquired
@@ -211,7 +212,7 @@ def command(group, argv):
         elif args.action == "acquire":
             output = acquire(args.input, args.source_store, rights_ref=args.rights_ref,
                              confirmed=args.acknowledge_permission, media_file=args.media_file, media_url=_url(args, "media_url"),
-                             twitch_download=args.twitch_download, portrait=args.portrait, expected_sha256=args.sha256,
+                             youtube_download=args.youtube_download, twitch_download=args.twitch_download, portrait=args.portrait, expected_sha256=args.sha256,
                              limits=Limits(max_bytes=args.max_download_mib * 1024**2, total_seconds=args.download_timeout,
                                            retries=args.retries), job_id=args.job_id, progress=_progress).public()
         elif args.action in {"status", "stop", "cancel"}:

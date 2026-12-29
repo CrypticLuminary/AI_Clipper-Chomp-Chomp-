@@ -39,13 +39,14 @@ def command(group, argv):
     mode.add_argument("--monitor", action="store_true")
     start.add_argument("--spool", type=Path)
     start.add_argument("--live-seconds", type=int, default=300)
+    start.add_argument("--youtube-download", action="store_true")
     start.add_argument("--twitch-download", action="store_true")
     start.add_argument("--provider-model")
     start.add_argument("--confirm-provider", action="store_true")
     start.add_argument("--asr-model", default="small")
     start.add_argument("--asr-device", choices=("cpu", "cuda"), default="cpu")
     start.add_argument("--transcribe", action=argparse.BooleanOptionalAction, default=True)
-    start.add_argument("--timeout", type=int, default=3600)
+    start.add_argument("--timeout", type=int, default=43200)
     check = sub.add_parser("validate")
     check.add_argument("requirements", type=Path)
     sub.add_parser("list")
@@ -88,7 +89,7 @@ def command(group, argv):
                       "feed_url": url(args.feed_url_env), "live_seconds": args.live_seconds,
                       "kind": "monitor" if args.monitor else "live" if args.live or args.spool else "recording",
                       "transcribe": args.transcribe,
-                      "twitch_download": args.twitch_download, "provider_model": args.provider_model,
+                      "youtube_download": args.youtube_download, "twitch_download": args.twitch_download, "provider_model": args.provider_model,
                       "provider_confirmed": args.confirm_provider, "asr_model": args.asr_model,
                       "asr_device": args.asr_device, "timeout": args.timeout}
             job = manager.start(config, trusted_local=True)

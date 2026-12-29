@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 import re
 
-MAX_CLIPS = 20
+MAX_CLIPS = 100
 RESOLUTIONS = (540, 720, 1080)
 ASPECTS = ("9:16", "16:9", "1:1")
 LAYOUTS = ("shorts", "fit", "letterbox", "facecam-gameplay", "gameplay-only")
@@ -49,6 +49,8 @@ class ClipControl:
     reasoning_calls: int | None = None
     reasoning_seconds: int = 600
     engine: str = "evolution"
+    allow_overlap: bool = False
+    use_yolox: bool = False
 
     def __post_init__(self):
         for name, lo, hi in (
@@ -65,7 +67,11 @@ class ClipControl:
         if self.preferred_ms is not None and (type(self.preferred_ms) is not int or
                                               not self.min_ms <= self.preferred_ms <= self.max_ms):
             raise ValueError("Preferred duration must lie within the requested duration range")
-        if self.mode not in {"TARGET", "UP_TO"} or self.aspect not in ASPECTS or self.resolution not in RESOLUTIONS:
+        if type(self.allow_overlap) is not bool or type(self.use_yolox) is not bool:
+            raise ValueError("Overlap and YOLOX settings must be Boolean")
+        if self.use_yolox and self.mode != "EXACT":
+            raise ValueError("YOLOX evidence requires an exact batch")
+        if self.mode not in {"EXACT", "TARGET", "UP_TO"} or self.aspect not in ASPECTS or self.resolution not in RESOLUTIONS:
             raise ValueError("Choose a supported count mode, aspect ratio, and resolution")
         if self.container != "mp4" or self.codec != "h264":
             raise ValueError("The supported output is MP4 with H.264 video and AAC audio")
@@ -161,7 +167,7 @@ class ClipControl:
     def export_summary(self, produced: int, decisions=()):
         from collections import Counter
         return {"mode": self.mode, "requested": self.clips, "produced": produced,
-                "shortfall": max(0, self.clips - produced) if self.mode == "TARGET" else None,
+                "shortfall": max(0, self.clips - produced) if self.mode in {"TARGET", "EXACT"} else None,
                 "explanation": ("The available distinct candidates did not meet the configured editorial, duration, or processing requirements."
-                                if self.mode == "TARGET" and produced < self.clips else None),
+                                if self.mode in {"TARGET", "EXACT"} and produced < self.clips else None),
                 "decisions": dict(Counter(decisions))}

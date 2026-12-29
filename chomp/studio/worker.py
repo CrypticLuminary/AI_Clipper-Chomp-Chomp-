@@ -37,6 +37,7 @@ def recording(store, jid, cfg, secrets, requirements, tick):
         tick("acquiring_media")
         acquired = acquire(source, store.root / "acquisition", rights_ref=cfg["rights_ref"], confirmed=True,
                            media_file=path, media_url=remote if not path else None,
+                           youtube_download=cfg.get("youtube_download", False),
                            twitch_download=cfg.get("twitch_download", False),
                            progress=lambda s: tick("acquiring_media", bytes_received=s.get("bytes_received"),
                                                     bytes_total=s.get("bytes_total")))
@@ -140,7 +141,8 @@ def main(root, jid):
             status = "partial" if result.get("analysis_status") == "partial" or result.get("count_result", {}).get("shortfall") else "completed"
             store.update(jid, status=status, stage=status, manifest=str(path),
                          count_result=result.get("count_result"), candidate_count=result.get("candidate_count", 0),
-                         produced=len(result.get("clips", [])), warnings=result.get("warnings", [])[:60],
+                         produced=result.get("count_result", {}).get("produced", len(result.get("clips", []))),
+                         warnings=result.get("warnings", [])[:60],
                          progress={"produced": len(result.get("clips", [])), "candidates": result.get("candidate_count", 0)},
                          timing=result.get("timing"))
             return 0

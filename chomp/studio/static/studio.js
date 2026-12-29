@@ -88,6 +88,7 @@ async function inspectSource() {
     if (live && !by("video-file").files.length) setMode("live");
     if (s.live_status === "completed" && !input("feed-url")) setMode("recording");
     area.replaceChildren(summary, el("p", live ? "Live broadcast. Attach a creator HLS feed to capture clips." :
+      s.platform === "youtube" ? "Import a permitted recording directly or attach your original file." :
       "Attach a creator original to render clips. The share link provides source information and platform playback."));
     const actions = el("div", undefined, "inline");
     if (s.canonical_url) {
@@ -121,7 +122,7 @@ async function inspectSource() {
 }
 
 function requirements() {
-  return {clips:number("clip-count"), mode:input("count-mode"), min_ms:ms("duration-min"), max_ms:ms("duration-max"),
+  return {allow_overlap:by("overlap").checked, use_yolox:input("count-mode")==="EXACT" && by("yolox").checked, clips:number("clip-count"), mode:input("count-mode"), min_ms:ms("duration-min"), max_ms:ms("duration-max"),
     preferred_ms:ms("duration-pref"), campaign_min_ms:ms("campaign-min"), campaign_max_ms:ms("campaign-max"),
     aspect:input("aspect"), resolution:number("resolution"), layout:input("layout"), captions:by("captions").checked,
     audio_profile:input("audio"), audio_stream:number("audio-track", 0), hardware:input("hardware"),
@@ -138,10 +139,12 @@ async function submit(event) {
     if (kind === "live" && !input("feed-url")) {
       throw new Error("Add a creator-authorized HLS playlist. Use Monitor live status for a platform URL without a feed.");
     }
+    let youtube = false;
     if (kind === "recording" && input("source-url") && !by("video-file").files.length &&
         !input("media-url") && !by("twitch-download").checked) {
       const host = new URL(input("source-url")).hostname.toLowerCase();
-      if (/^(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be|twitch\.tv)$/.test(host) || host === "clips.twitch.tv")
+      youtube = /^(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)$/.test(host);
+      if (/^(?:(?:www|m)\.)?twitch\.tv$/.test(host) || host === "clips.twitch.tv")
         throw new Error("Attach the creator's original recording or an authorized HTTPS file to render this source.");
     }
     const control = requirements();
@@ -155,6 +158,7 @@ async function submit(event) {
       rights_ref:input("rights-ref"), confirmed:by("permission").checked,
       asr_device:input("asr-device"), provider_model:input("provider-model") || null,
       provider_confirmed:by("provider-confirmed").checked, requirements:control,
+      youtube_download:youtube, transcribe:kind === "live" || by("transcribe").checked,
       twitch_download:kind === "recording" && by("twitch-download").checked});
     announce("Job submitted.");
     await selectJob(result.id);
@@ -175,9 +179,12 @@ async function jobs() {
 
 async function selectJob(id) {
   state.job = id;
+  history.replaceState(null, "", "?job=" + id + location.hash);
   state.rendered = null;
   by("clip-list").replaceChildren();
   by("download-all").hidden = true;
+  by("result-tools").hidden = true;
+  by("clip-filter").value = "all";
   by("result-note").textContent = "Clips will appear here after rendering.";
   await refresh();
   await jobs();
@@ -189,7 +196,10 @@ async function refresh() {
   const data = await request("/api/jobs/" + id);
   if (id !== state.job) return;
   const details = data.progress || {};
-  let message = data.error?.message || [
+  const errorText = typeof data.error === "string" ? data.error : data.error?.message;
+  let message = errorText || [
+    details.current_clip ? "Rendering " + details.current_clip + " of " + details.selected : null,
+    details.source_ms !== undefined ? "Scanned " + Math.floor(details.source_ms/60000) + " min" : null,
     details.candidates !== undefined ? details.candidates + " candidates" : null,
     details.investigated !== undefined ? details.investigated + " investigated" : null,
     details.ingested_chunks !== undefined ? details.ingested_chunks + " chunks" : null,
@@ -208,7 +218,7 @@ async function refresh() {
     if (data.kind === "monitor" && data.status === "completed")
       announce(data.monitor_summary, false, "result-note");
     else if (data.status === "completed" || data.status === "partial") await renderClips(id);
-    else announce(data.error?.message || "This job has no completed exports.", Boolean(data.error), "result-note");
+    else announce(errorText || "This job has no completed exports.", Boolean(data.error), "result-note");
     await jobs();
   }
 }
@@ -221,7 +231,21 @@ async function renderClips(id) {
   const suffix = data.count_result?.shortfall ? " · Shortfall " + data.count_result.shortfall + ". " + data.count_result.explanation : "";
   announce(data.clips.length ? data.clips.length + " clips ready for review" + suffix :
     "No candidates met the requirements." + suffix, false, "result-note");
-  by("clip-list").replaceChildren(...data.clips.map(c => clipCard(id, c)));
+  if (data.count_result?.reserve_cuts) by("result-note").append(" Includes " + data.count_result.reserve_cuts + " fallback cuts.");
+  if (data.analysis_warnings?.length) by("result-note").append(" " + data.analysis_warnings.join(" "));
+  by("result-tools").hidden = !data.clips.length;
+  const draw = () => {
+    const filter = input("clip-filter");
+    const items = data.clips.filter(c => {
+      const model = ["batch_director","batch_minilm","batch_yolox","evolution_director_verified"].includes(c.ranking_method);
+      return filter === "all" || (filter === "model") === model;
+    });
+    if (input("clip-sort") === "time") items.sort((a,b) => a.start_ms-b.start_ms);
+    by("clip-list").replaceChildren(...items.map(c => clipCard(id,c)));
+    if (!items.length && data.clips.length) by("clip-list").append(el("p","No clips match this filter."));
+  };
+  by("clip-sort").onchange = by("clip-filter").onchange = draw;
+  draw();
 }
 
 function clipCard(id, clip) {
@@ -230,7 +254,7 @@ function clipCard(id, clip) {
   if (clip.has_video) {
     const video = el("video");
     video.controls = true;
-    video.preload = "metadata";
+    video.preload = "none";
     video.playsInline = true;
     video.src = root + "play" + (clip.revision ? "?revision=" + clip.revision : "");
     video.setAttribute("aria-label", clip.title || "Clip " + clip.index);
@@ -243,6 +267,12 @@ function clipCard(id, clip) {
     (clip.width && clip.height ? " · " + clip.width + "×" + clip.height : "")));
   const label = clip.visual_disposition === "NEEDS_FRAMING" ? "Framing diagnostic · reframe the clip" :
     clip.revision ? "Manual revision · review again" :
+    clip.ranking_method === "batch_director" ? "Codex story selection" :
+    clip.ranking_method === "batch_minilm" ? "MiniLM dialogue selection" :
+    clip.ranking_method === "batch_dialogue" ? "Dialogue timing" :
+    clip.ranking_method === "batch_yolox" ? "YOLOX subject interruption" :
+    clip.ranking_method === "batch_signal" ? "Activity cue · check the story" :
+    clip.ranking_method === "batch_reserve" ? "Count fallback · check for a highlight" :
     clip.ranking_method === "evolution_director_verified" ? "Model-verified · human review pending" : "Local review";
   text.append(el("p", label, "method"));
   if (clip.description) text.append(el("p", clip.description.slice(0, 340)));
@@ -376,7 +406,24 @@ by("edit-form").addEventListener("submit", async event => {
 by("job-form").addEventListener("submit", submit);
 by("inspect-button").addEventListener("click", inspectSource);
 by("video-file").addEventListener("change", () => { by("video-name").textContent = by("video-file").files[0]?.name || "MP4, MOV, MKV, WebM or TS"; });
+function describeCount() {
+  const exact = input("count-mode") === "EXACT";
+  by("yolox").disabled = !exact;
+  const seconds = number("clip-count") * Math.max(number("duration-min"),number("campaign-min"));
+  by("count-hint").textContent = exact ?
+    "Includes lower-confidence cuts when needed. " + (by("overlap").checked ? "Overlap allowed." :
+      "Needs at least " + Math.ceil(seconds) + " seconds of usable footage.") :
+    "Returns fewer clips when the quality threshold or review budget limits selection.";
+}
+for (const id of ["clip-count","duration-min","campaign-min","count-mode","overlap"])
+  by(id).addEventListener("input", describeCount);
+describeCount();
+
 function setMode(mode) {
+  const exact = by("count-mode").querySelector('[value="EXACT"]');
+  exact.disabled = mode === "live";
+  if (mode === "live" && input("count-mode") === "EXACT") by("count-mode").value = "UP_TO";
+  describeCount();
   document.querySelector("input[name=source-mode][value=" + mode + "]").checked = true;
   by("live-fields").hidden = mode !== "live";
   by("recording-fields").hidden = mode === "live";
@@ -394,6 +441,9 @@ by("preset").addEventListener("change", () => {
     "reasoning-calls":p.reasoning_calls ?? "",
     "duration-min":p.min_ms/1000,"duration-max":p.max_ms/1000,"duration-pref":p.preferred_ms == null ? "" : p.preferred_ms/1000};
   for (const [id,value] of Object.entries(fields)) if (value !== undefined && !Number.isNaN(value)) by(id).value = value;
+  if (p.allow_overlap !== undefined) by("overlap").checked = p.allow_overlap;
+  if (p.use_yolox !== undefined) by("yolox").checked = p.use_yolox;
+  describeCount();
   if (p.captions !== undefined) by("captions").checked = p.captions;
 });
 function loadPresets(presets) {
@@ -427,7 +477,17 @@ by("load-frame").addEventListener("click", loadFrame);
 by("close-edit").addEventListener("click", () => by("edit-dialog").close());
 request("/api/session").then(data => {
   state.token = data.token;
+  const caps = data.capabilities || {};
+  if (!caps.youtube) by("import-hint").textContent = "For YouTube links, run Setup-YouTube.cmd once and restart Studio. Only download permitted recordings.";
+  else if (!caps.javascript) by("import-hint").textContent = "YouTube import needs a supported Deno or Node.js runtime.";
+  by("model-status").textContent = [
+    caps.language ? "MiniLM configured" : "MiniLM unavailable",
+    caps.yolox ? "YOLOX found" : "YOLOX unavailable",
+    caps.codex ? "Codex CLI found" : "Codex CLI unavailable"
+  ].join(" · ");
   loadPresets(data.presets);
+  const jobId = new URLSearchParams(location.search).get("job");
+  if (/^[a-f0-9]{32}$/.test(jobId || "")) return selectJob(jobId);
   return jobs();
 }).catch(error => announce(error.message,true));
 setInterval(() => { if (state.job && state.rendered !== state.job) refresh().catch(error => announce(error.message,true)); }, 900);
