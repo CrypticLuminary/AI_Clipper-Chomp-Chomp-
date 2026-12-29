@@ -16,7 +16,7 @@ from chomp.studio.server import _PATTERN
 from chomp.yolox import disruptions
 
 
-@pytest.mark.parametrize("count", [1, 5, 10, 20, 100])
+@pytest.mark.parametrize("count", [1, 5, 10, 20, 100, 200, 500])
 def test_exact_pack_even_without_evidence(count):
     req = ClipControl(clips=count, mode="EXACT")
     pool = list(reserves(515, 515+count*6000, 6000, 22000, req))
@@ -32,8 +32,8 @@ def test_schedule_avoids_greedy_trap_and_never_duplicates_interval():
     assert len(schedule(options, 5)) == 2
     assert len(schedule(options*2, 5, True)) == 3
     assert len(schedule(options, 0)) == 0
-    assert _PATTERN.fullmatch("/api/jobs/" + "a"*32 + "/clips/100/play")
-    assert not _PATTERN.fullmatch("/api/jobs/" + "a"*32 + "/clips/101/play")
+    assert _PATTERN.fullmatch("/api/jobs/" + "a"*32 + "/clips/500/play")
+    assert not _PATTERN.fullmatch("/api/jobs/" + "a"*32 + "/clips/501/play")
 
 
 def test_words_split_across_silence():
@@ -134,6 +134,37 @@ def test_download_rejects_abandoned_and_invalid_results(monkeypatch,tmp_path):
     with pytest.raises(BridgeError,match="Missing"):
         youtube.download(source,tmp_path/"dest",Limits(),None,lambda *a:None,lambda:None)
     assert not (tmp_path/"dest").exists()
+
+
+def test_youtube_quality_selection_and_cache_isolation(monkeypatch, tmp_path):
+    from chomp.streambridge import youtube
+    from chomp.streambridge.acquire import Limits
+    from importlib import import_module
+
+    monkeypatch.setattr(youtube.importlib.util, "find_spec", lambda _: True)
+    for quality in ("360", "720", "1080", "1440", "2160"):
+        cmd = youtube.command("https://youtu.be/M7lc1UVf-VE", Limits(), quality)
+        assert cmd[cmd.index("-f") + 1] == f"bv[height<={quality}]+ba/b[height<={quality}]"
+    assert youtube.command("https://youtu.be/M7lc1UVf-VE", Limits(), "best")[
+        youtube.command("https://youtu.be/M7lc1UVf-VE", Limits(), "best").index("-f") + 1] == "bv*+ba/b"
+    with pytest.raises(BridgeError):
+        youtube.command("https://youtu.be/M7lc1UVf-VE", Limits(), "1080/evil")
+
+    module = import_module("chomp.streambridge.acquire")
+    monkeypatch.setattr(module, "inspect", lambda source, **kwargs: (source, None))
+    monkeypatch.setattr(module, "verify_local", lambda path, remote: {"duration_ms": 30000})
+    calls = []
+    def fake_download(source, dest, limits, expected, progress, cancel, quality):
+        from hashlib import sha256
+        calls.append(quality)
+        data = quality.encode()
+        dest.write_bytes(data)
+        return sha256(data).hexdigest()
+    monkeypatch.setattr(youtube, "download", fake_download)
+    common = {"rights_ref": "fixture", "confirmed": True, "youtube_download": True}
+    for quality in ("720", "1080", "720"):
+        acquire("https://youtu.be/M7lc1UVf-VE", tmp_path, youtube_quality=quality, **common)
+    assert calls == ["720", "1080"]
 
 
 def test_exact_cli_renders_and_reuses_verified_media(tmp_path, capsys):

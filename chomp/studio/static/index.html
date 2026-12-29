@@ -22,6 +22,36 @@
     </div>
 
     <form id="job-form">
+      <section class="panel campaign-panel" aria-labelledby="campaign-heading">
+        <div class="panel-head"><div><h2 id="campaign-heading">Campaign settings</h2><p>Import a brief or configure the clip manually.</p></div></div>
+        <div class="panel-body">
+          <div class="inline"><input id="campaign-url" type="url" placeholder="Paste a public HTTPS link to apply settings" aria-label="Campaign link"><button id="campaign-import" class="secondary" type="button">Import</button><button id="detach-campaign" type="button" class="secondary">Detach</button></div>
+          <label for="campaign-files">Campaign documents</label>
+          <input id="campaign-files" type="file" accept=".pdf,.txt,.md" multiple>
+          <button id="campaign-read-files" class="secondary" type="button">Read again</button>
+          <p class="hint">Select up to 10 PDF, TXT or Markdown files to apply their settings automatically. Review imported settings and any requirements that need manual handling.</p>
+          <details><summary>Paste a campaign brief</summary>
+            <label for="campaign-brief">Campaign requirements</label><textarea id="campaign-brief" rows="5" maxlength="50000" placeholder="Paste the requirements here"></textarea>
+            <button id="campaign-extract" class="secondary" type="button">Read brief</button>
+          </details>
+          <details><summary>Review or paste a campaign profile</summary>
+            <label for="campaign-profile">Campaign profile JSON</label>
+            <textarea rows="9" id="campaign-profile" placeholder="Import above or paste a v1 profile. Clear to detach."></textarea>
+            <button id="save-profile" type="button">Save profile JSON</button>
+          </details>
+          <label class="check"><input type="checkbox" id="onscreen-title"> Show an opening title based on the dialogue</label>
+          <label for="closing-cta">Closing call to action <small>Last 2.8 seconds</small></label>
+          <input id="closing-cta" type="text" maxlength="72" list="cta-options" placeholder="Optional on-screen text">
+          <datalist id="cta-options"></datalist>
+          <label class="check" id="rotate-row" hidden><input type="checkbox" id="rotate-ctas"> Rotate approved closing lines across clips in this batch</label>
+          <div id="campaign-results" class="source-info" hidden aria-live="polite"></div>
+          <div id="campaign-confirmations" hidden>
+            <label class="check"><input type="checkbox" id="source-confirmed"> I verified this campaign source, its usage rights and the exact allowed time range</label>
+            <label class="check"><input type="checkbox" id="campaign-reviewed"> I reviewed the rules and confirmed permission for AI editing</label>
+          </div>
+          <p class="hint">Imported values are drafts. Review all campaign requirements and account rules before submitting clips.</p>
+        </div>
+      </section>
       <div class="layout">
         <section class="panel" id="source-panel" aria-labelledby="source-heading">
           <div class="panel-head"><div><h2 id="source-heading">Source</h2><p>Start with an authorized recording or creator feed.</p></div>
@@ -36,13 +66,39 @@
             <div id="source-info" class="source-info" hidden></div>
             <div id="recording-fields">
               <p class="hint" id="import-hint">Paste a completed YouTube link to import with yt-dlp, or choose a file below. Only import videos you have permission to download.</p>
-              <label class="check"><input id="transcribe" type="checkbox" checked> Analyze speech with local Whisper. Turn off for a faster visual and audio pass.</label>
-              <label class="file-area" for="video-file"><span class="file-glyph" aria-hidden="true">+</span><span><strong>Choose a local recording</strong><small id="video-name">MP4, MOV, MKV, WebM or TS</small></span></label>
-              <input id="video-file" class="sr" type="file" accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
+              <details><summary>YouTube queue and quality</summary>
+                <label for="more-links">Additional YouTube recordings · one link per line</label>
+                <textarea id="more-links" rows="3" placeholder="Up to 500 links including the first. Each gets its own job and clip count."></textarea>
+                <label for="priority">Queue priority</label><select id="priority"><option value="normal">Normal · in order</option><option value="high">High · next available</option><option value="background">Background</option></select>
+                <label for="section-minutes">Download sections</label>
+                <select id="section-minutes"><option value="0">Entire recording</option><option value="10">10 minutes</option><option value="15">15 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="60">One hour</option></select>
+                <div id="section-options" hidden>
+                  <label for="context-minutes">Shared context in minutes</label><input id="context-minutes" type="number" value="5" min="0" max="10">
+                  <label class="check"><input id="keep-sections" type="checkbox"> Keep source sections for later edits</label>
+                  <p class="hint">Complete stories or Exact batch only. Shared context is downloaded once. One section loads ahead. Releasing media disables re-editing. Use automatic speech recognition or disable transcription.</p>
+                </div>
+                <label for="youtube-quality">Maximum source resolution</label>
+                <select id="youtube-quality"><option value="1080">Up to 1080p</option><option value="best">Best available</option><option value="2160">Up to 4K (2160p)</option><option value="1440">Up to 1440p</option><option value="720">Up to 720p</option><option value="480">Up to 480p</option><option value="360">Up to 360p</option></select>
+                <p class="hint">Chomp chooses the best available quality within this limit. Download quality and clip export resolution are separate.</p>
+              </details>
+              <details><summary>Speech and transcript</summary>
+              <label class="check"><input id="transcribe" type="checkbox" checked> Analyze speech with local Whisper.</label>
+              <label for="transcript-file">Source-clock transcript JSON</label><input id="transcript-file" type="file" accept=".json">
+              </details>
+              <div class="original-choice" id="original-choice" hidden>
+                <button class="secondary" id="choose-original" type="button">Open original</button>
+                <span class="hint">Read from this computer without copying. Keep the file in place for edits.</span>
+              </div>
+              <label class="file-area" for="video-file"><span class="file-glyph" aria-hidden="true">+</span><span><strong>Copy recordings into Studio</strong><small id="video-name">MP4, MOV, MKV, WebM or TS</small></span></label>
+              <input id="video-file" multiple class="sr" type="file" accept=".mp4,.mov,.mkv,.webm,.ts,.avi,.m4v">
+              <div class="inline" id="selected-recording" hidden>
+                <p class="hint" id="selected-name" role="status"></p>
+                <button class="secondary" type="button" id="clear-recording">Clear selection</button>
+              </div>
+              <p class="hint" id="recording-note" role="status"></p>
               <details><summary>Other media and transcript options</summary>
                 <label for="media-url">Authorized HTTPS recording</label><input id="media-url" type="url" placeholder="https://creator.example/original.mp4">
                 <label class="check"><input id="twitch-download" type="checkbox"> Use a permitted Twitch clip download</label>
-                <label for="transcript-file">Source-clock transcript JSON</label><input id="transcript-file" type="file" accept=".json">
               </details>
             </div>
             <div id="live-fields" hidden>
@@ -61,25 +117,54 @@
             <select id="preset" aria-label="Apply a preset"><option value="">Presets</option><option value="shorts">Shorts</option><option value="story">Story</option><option value="landscape">Landscape</option></select>
           </div>
           <div class="panel-body specs">
-            <div class="grid-two"><div><label for="clip-count">Clip count</label><input id="clip-count" type="number" min="1" max="100" value="5" required></div>
-              <div><label for="count-mode">Count mode</label><select id="count-mode"><option value="EXACT">Exact batch</option><option value="UP_TO">Up to</option><option value="TARGET">Quality target</option></select></div></div>
+            <div class="grid-two"><div><label for="clip-count">Clip count</label><input id="clip-count" type="number" min="1" max="500" value="5" required></div>
+              <div><label for="count-mode">Count mode</label><select id="count-mode"><option value="STORY">Complete stories</option><option value="EXACT">Exact batch (drafts)</option><option value="UP_TO">Up to</option><option value="TARGET">Quality target</option></select></div></div>
             <p id="count-hint" class="hint" aria-live="polite"></p>
+            <label class="caption-switch" for="captions">
+              <span>Captions / subtitles<small>Add text to the video. Speech analysis runs separately.</small></span>
+              <input type="checkbox" role="switch" autocomplete="off" id="captions">
+              <span class="switch-state" aria-hidden="true"></span>
+            </label>
+            <div id="caption-options" class="grid-two" hidden>
+            <div><label for="caption-theme">Caption style</label><select id="caption-theme"></select></div>
+            <div><label for="caption-position">Placement</label><select id="caption-position"><option value="lower">Lower</option><option value="middle">Middle</option><option value="upper">Upper</option></select></div>
+            </div>
+            <div id="director-panel">
+              <div id="story-backend">
+                <label for="story-provider">Story editor</label>
+                <select id="story-provider"><option value="auto">Auto · Qwen 4B then 9B</option><option value="4b">Qwen3-VL 4B · local</option><option value="9b">Qwen3.5 9B · local</option><option value="codex">Codex CLI</option><option value="local">Local vision model (llama.cpp)</option></select>
+                <p class="hint" id="local-hint" hidden>Auto retries a scene with 9B when 4B finds no complete story. Each model runs separately. For an external llama.cpp server use port 18941.</p>
+              </div>
+              <div id="codex-controls">
+                <label for="provider-model">Director model</label><input id="provider-model" placeholder="Codex model name">
+                <label class="check"><input id="provider-confirmed" type="checkbox"> Send sampled frames, dialogue and preferences to this Codex model using my signed-in CLI allowance.</label>
+              </div>
+            </div>
+            <details><summary>Clip timing and overlap</summary>
             <label class="check"><input id="overlap" type="checkbox"> Allow nearby clips to share footage</label>
             <div class="grid-three">
               <div><label for="duration-min">Min seconds</label><input id="duration-min" type="number" min="1" max="60" step=".001" value="6" required></div>
               <div><label for="duration-max">Max seconds</label><input id="duration-max" type="number" min="1" max="60" step=".001" value="45" required></div>
               <div><label for="duration-pref">Preferred</label><input id="duration-pref" type="number" min="1" max="60" step=".001" placeholder="Auto"></div>
             </div>
+            </details>
+            <details><summary>Layout, export quality and audio</summary>
             <div class="grid-two">
               <div><label for="aspect">Aspect ratio</label><select id="aspect"><option>9:16</option><option>16:9</option><option>1:1</option></select></div>
-              <div><label for="resolution">Resolution</label><select id="resolution"><option value="540">540 px short edge</option><option value="720">720 px short edge</option><option value="1080">1080 px short edge</option></select></div>
-              <div><label for="layout">Layout</label><select id="layout"><option value="shorts">Automatic Shorts</option><option value="fit">Fit source</option><option value="gameplay-only">Fill frame</option><option value="letterbox">Full-source review</option></select></div>
+              <div><label for="resolution">Clip export resolution</label><select id="resolution"><option value="540">540 px short edge</option><option value="720">720 px short edge</option><option value="1080">1080 px short edge</option></select></div>
+              <div><label for="layout">Layout</label><select id="layout"><option value="shorts">Automatic Shorts</option><option value="facecam-gameplay">Streamer above screen</option><option value="fit">Fit source</option><option value="gameplay-only">Fill frame</option><option value="letterbox">Full-source review</option></select></div>
               <div><label for="audio">Audio</label><select id="audio"><option value="original">Original levels</option><option value="balanced">Normalize</option></select></div>
             </div>
-            <label class="check"><input type="checkbox" id="captions" checked> Burn in captions</label>
-            <label for="instructions">Moment preferences <small>MiniLM or Codex</small></label><textarea id="instructions" rows="2" maxlength="4000" placeholder="Favor the setup and payoff of each story."></textarea>
+            <div id="split-options" hidden>
+              <label for="cam-box">Camera crop · x,y,width,height in source pixels</label><input id="cam-box" placeholder="0,0,438,344">
+              <label for="screen-box">Screen crop · optional</label><input id="screen-box" placeholder="454,0,1020,1080">
+            </div>
+            <label for="sound-cue">Sound accent at payoff</label><select id="sound-cue"><option value="off">Off</option><option value="auto">Let the story editor decide</option></select>
+            </details>
+            <label for="instructions">Moment preferences <small>Story editor or MiniLM</small></label><textarea id="instructions" rows="2" maxlength="4000" placeholder="Favor the setup and payoff of each story."></textarea>
             <details><summary>AI editor and processing options</summary>
               <p class="hint" id="model-status"></p>
+              <label class="check"><input id="dialogue-only" type="checkbox"> Review dialogue only in Complete stories. Faster for interviews and conversations. Visual action is not evaluated.</label>
               <label class="check"><input id="yolox" type="checkbox"> Scan objects twice a second with YOLOX. This can take hours on long VODs.</label>
               <div class="grid-two">
                 <div><label for="campaign-min">Campaign min seconds</label><input id="campaign-min" type="number" min="1" max="60" value="1"></div>
@@ -90,11 +175,11 @@
                 <div><label for="asr-device">Whisper device</label><select id="asr-device"><option value="cpu">CPU</option><option value="cuda">CUDA with CPU fallback</option></select></div>
                 <div><label for="audio-track">Audio track index</label><input id="audio-track" type="number" min="0" max="63" value="0"></div>
                 <div><label for="reasoning-calls">Reasoning call limit</label><input id="reasoning-calls" type="number" min="2" max="120" placeholder="Auto"></div>
+                <div><label for="reasoning-seconds">Model budget in seconds</label><input id="reasoning-seconds" type="number" min="10" max="36000" value="1800"></div>
               </div>
               <label for="preset-name">Save these requirements</label>
               <div class="inline"><input id="preset-name" maxlength="40" placeholder="Preset name"><button id="save-preset" type="button" class="secondary">Save preset</button></div>
-              <label for="provider-model">Director model</label><input id="provider-model" placeholder="Optional Codex CLI model name">
-              <label class="check"><input id="provider-confirmed" type="checkbox"> Send sampled frames and dialogue to the named Codex model for story selection. Uses your signed-in CLI allowance.</label>
+
             </details>
           </div>
         </section>
@@ -109,21 +194,52 @@
           <div id="status" role="status" aria-live="polite" class="status"><strong>No job selected</strong><p>Submit a recording to see processing details here.</p></div>
           <div class="job-actions"><button id="cancel-job" type="button" class="secondary" hidden>Cancel</button><button id="retry-job" type="button" class="secondary" hidden>Retry</button></div>
           <ol id="events" class="events" aria-label="Stages"></ol>
-          <div id="jobs" class="jobs"></div>
+          <input id="find-job" type="search" placeholder="Source, status or job ID" aria-label="Filter jobs"><div id="jobs" class="jobs"></div><p id="history-empty" class="hint" hidden></p><button type="button" id="older-jobs" hidden>Show 50 more</button>
         </div>
       </section>
       <section class="panel results" id="results" aria-labelledby="results-heading">
-        <div class="panel-head"><div><h2 id="results-heading">Results</h2><p>Play, trim, and review your exports.</p></div><a id="download-all" class="secondary" hidden>Download ZIP</a></div>
-        <div class="panel-body"><p id="result-note">Clips will appear here after rendering.</p><div class="inline" id="result-tools" hidden><label for="clip-sort">Order</label><select id="clip-sort"><option value="rank">Rank</option><option value="time">Source time</option></select><label for="clip-filter">Show</label><select id="clip-filter"><option value="all">All</option><option value="model">Model picks</option><option value="other">Other cuts</option></select></div><div id="clip-list" class="clip-list"></div></div>
+        <div class="panel-head"><div><h2 id="results-heading">Results</h2><p>Play, trim, and review your exports.</p></div><div class="inline"><a id="download-approved" class="primary" hidden>Approved only</a><a id="download-all" class="secondary" hidden>All drafts (ZIP)</a></div></div>
+        <div class="panel-body"><p id="result-note">Clips will appear here after rendering.</p><div class="inline" id="result-tools" hidden><label for="clip-sort">Order</label><select id="clip-sort"><option value="rank">Rank</option><option value="time">Source time</option></select><label for="clip-filter">Show</label><select id="clip-filter"><option value="all">All</option><option value="pending">Awaiting decision</option><option value="uncertain">Revisit</option><option value="approve">Approved</option><option value="reject">Rejected</option><option value="timing">Fast captions</option><option value="creator">Missing name</option><option value="model">Model picks</option><option value="other">Other cuts</option></select></div><p id="decision-count" class="hint" role="status" hidden></p><section id="video-review" hidden aria-label="Video checks"></section>
+          <div id="clip-list" class="clip-list"></div></div>
       </section>
     </div>
   </main>
   <dialog id="edit-dialog">
     <form id="edit-form">
       <h2>Trim and reframe</h2><p>Times use the recording clock.</p>
-      <div class="grid-two"><div><label for="edit-start">Source start seconds</label><input id="edit-start" type="number" min="0" step=".001" required></div>
-        <div><label for="edit-end">Source end seconds</label><input id="edit-end" type="number" min="0" step=".001" required></div></div>
-      <label for="frame-time">Source frame seconds</label><input id="frame-time" type="number" min="0" step=".001">
+      <div class="grid-two"><div><label for="edit-start">Source start seconds</label><input id="edit-start" type="number" min="0" step=".001" required aria-describedby="edit-start-clock"><small id="edit-start-clock"></small></div>
+        <div><label for="edit-end">Source end seconds</label><input id="edit-end" type="number" min="0" step=".001" required aria-describedby="edit-end-clock"><small id="edit-end-clock"></small></div></div>
+        <p id="edit-length" class="hint" role="status"></p>
+        <label for="edit-title">Opening title <small>3–8 words, blank to omit</small></label>
+        <input id="edit-title" maxlength="72">
+        <label for="edit-cta">Closing call to action</label>
+        <input id="edit-cta" maxlength="72" list="cta-options">
+      <label class="caption-switch" for="edit-captions">
+              <span>Captions / subtitles<small>Re-render this clip with or without subtitles.</small></span>
+              <input type="checkbox" role="switch" autocomplete="off" id="edit-captions">
+              <span class="switch-state" aria-hidden="true"></span>
+            </label>
+      <div id="saved-caption-note" hidden>
+        <p class="hint">Switching captions off keeps your corrections for this cut. Changing the cut requires new captions.</p>
+        <label class="check"><input type="checkbox" id="reset-caption-edits"> Reset corrected captions to the original transcript for this revision.</label>
+      </div>
+      <details id="correct-captions" hidden>
+        <summary>Correct caption text</summary>
+        <p class="hint">Times are measured from the start of this clip. Finish trimming first. Text corrections lock the clip boundaries while these captions are in use.</p>
+        <div id="caption-fields"></div>
+      </details>
+      <details><summary>Text style and sound</summary>
+        <div id="edit-caption-options" class="grid-two"><div><label for="edit-theme">Caption style</label><select id="edit-theme"><option value="">Keep current</option></select></div>
+        <div><label for="edit-position">Placement</label><select id="edit-position"><option value="">Keep current</option></select></div></div>
+        <div class="grid-two"><div><label for="edit-accent">Sound accent</label><select id="edit-accent"><option value="">Keep current</option></select></div>
+        <div><label for="edit-accent-time">Seconds into the new clip</label><input type="number" step=".001" min="0" id="edit-accent-time" value="0"></div></div>
+      </details>
+      <details id="context-panel" hidden><summary>Ask the editor to revisit this moment</summary>
+        <label for="context-request">What context is missing?</label>
+        <textarea id="context-request" maxlength="1000" rows="2" placeholder="Include the question before the answer and keep the reaction."></textarea>
+        <label class="check"><input id="context-confirm" type="checkbox"> Review nearby frames, speech and my note with the original model. This uses another model call. Keep the times unchanged above.</label>
+      </details>
+      <label for="frame-time">Source frame seconds</label><input id="frame-time" type="number" min="0" step=".001" aria-describedby="frame-time-clock"><small id="frame-time-clock"></small>
       <div class="inline"><button id="load-frame" type="button" class="secondary">Load source frame</button><select id="region-type" aria-label="Region type"><option value="streamer_anchor">Streamer face anchor</option><option value="facecam_roi">Fixed streamer region</option><option value="gameplay_roi">Gameplay</option><option value="protected_hud_roi">Protected HUD</option></select></div>
       <canvas id="frame-canvas" hidden aria-label="Source frame for region selection"></canvas>
       <p id="region-note">Drag on the frame to mark a region.</p>

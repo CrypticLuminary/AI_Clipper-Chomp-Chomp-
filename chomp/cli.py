@@ -109,7 +109,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--evolution-embeddings", type=Path, help="local pinned MiniLM directory")
     p.add_argument("--evolution-audio-model", type=Path, help="local pinned YAMNet .tflite file")
     p.add_argument("--evolution-interest-model", type=Path, help="specific human-trained model version")
-    p.add_argument("--evolution-director-model", help="opt in to sending bounded evidence to subscription Codex CLI")
+    p.add_argument("--trial-dialogue", action="store_true",
+                   help="Experimental boundary suggestions with --story-local and --evolution-embeddings")
+    director = p.add_mutually_exclusive_group()
+    director.add_argument("--story-local", type=int, metavar="PORT", help="Use a local llama.cpp vision server for STORY")
+    director.add_argument("--story-folder", type=Path, help="Export and resume STORY review packets locally")
+    director.add_argument("--evolution-director-model", help="opt in to sending bounded evidence to subscription Codex CLI")
     p.add_argument("--evolution-reasoning-calls", type=int, default=8)
     p.add_argument("--evolution-reasoning-seconds", type=int, default=600)
     p.add_argument("--evolution-min-ms", type=int, default=6000)
@@ -127,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--speaker-turns", type=Path, help="optional anonymous speaker turns JSON")
     p.add_argument("--main-speaker-id", help="human-confirmed streamer ID")
     p.add_argument("--transcribe", action="store_true", help="use an installed local Whisper model")
+    p.add_argument("--burn-captions", action="store_true", help="Burn subtitles into batch clips when speech is available")
     p.add_argument("--refine-captions", action="store_true", help="get word timing on selected clips with local Whisper")
     p.add_argument("--asr-model", default="small", help="cached model name or local model directory")
     p.add_argument("--asr-device", choices=["cpu", "cuda"], default="cpu")
@@ -135,12 +141,12 @@ def main(argv: list[str] | None = None) -> int:
     count = p.add_mutually_exclusive_group()
     count.add_argument("--max-clips", type=int, choices=range(MAX_CLIPS + 1), default=3, metavar="N")
     count.add_argument("--clips", type=int, choices=range(1, MAX_CLIPS + 1), metavar="N",
-                       help="render an exact batch of 1-100 review cuts from a completed recording")
+                       help="render 1-100 review cuts. Uses STORY when a Director is set, otherwise EXACT drafts")
     p.add_argument("--proposals-per-hour", type=int, default=40)
     p.add_argument("--requirements", type=Path, help="shared ClipControl JSON settings")
-    p.add_argument("--count-mode", choices=("EXACT", "TARGET", "UP_TO"))
+    p.add_argument("--count-mode", choices=("STORY", "EXACT", "TARGET", "UP_TO"))
     p.add_argument("--allow-overlap", action="store_true")
-    p.add_argument("--yolox", action="store_true", help="Use CHOMP_YOLOX object evidence in EXACT mode")
+    p.add_argument("--yolox", action="store_true", help="Use CHOMP_YOLOX object evidence in EXACT or STORY mode")
     p.add_argument("--semantic-model", help="optional installed local Ollama GGUF model")
     p.add_argument("--semantic-port", type=int, default=11434)
     p.add_argument("--semantic-budget", type=int, default=12, help="max candidate judgments per VOD")
@@ -168,14 +174,19 @@ def main(argv: list[str] | None = None) -> int:
     _render_options(p)
     args = p.parse_args(argv)
     if args.clips is not None:
-        if args.start is not None or args.count_mode not in {None, "EXACT"}:
-            p.error("--clips is for automatic EXACT batches only")
-        args.max_clips, args.count_mode, args.render = args.clips, "EXACT", True
+        if args.start is not None or args.count_mode not in {None, "EXACT", "STORY"}:
+            p.error("--clips is for automatic completed batches only")
+        args.max_clips, args.render = args.clips, True
     requirements = None
     try:
         values = json.loads(args.requirements.read_text(encoding="utf-8-sig")) if args.requirements else None
+        if values is not None and not isinstance(values, dict):
+            raise ValueError("Clip requirements must be a JSON object")
+        if args.clips is not None and args.count_mode is None:
+            use_model = args.evolution_director_model or args.story_local is not None or args.story_folder
+            args.count_mode = "STORY" if use_model or (values or {}).get("mode") == "STORY" else "EXACT"
         if args.count_mode or args.allow_overlap or args.yolox:
-            values = {**(values if values is not None else {"clips": args.max_clips, "engine": "evolution" if args.count_mode == "EXACT" else args.engine,
+            values = {**(values if values is not None else {"clips": args.max_clips, "engine": "evolution" if args.count_mode in {"STORY", "EXACT"} else args.engine,
                 "min_ms": args.evolution_min_ms, "max_ms": args.evolution_max_ms, "layout": args.layout,
                 "audio_stream": args.audio_stream, "hardware": args.hardware_profile,
                 "resolution": 1080 if args.profile == "final" else 540}), "mode": args.count_mode or (values or {}).get("mode", "EXACT")}
@@ -195,8 +206,10 @@ def main(argv: list[str] | None = None) -> int:
                 values["reasoning_calls"] = args.evolution_reasoning_calls
                 values["reasoning_seconds"] = args.evolution_reasoning_seconds
         if values is not None:
+            if args.burn_captions or args.refine_captions:
+                values["captions"] = True
             requirements = ClipControl.parse(values)
-            args.engine = "evolution" if requirements.mode == "EXACT" else requirements.engine
+            args.engine = "evolution" if requirements.batch else requirements.engine
     except (ValueError, TypeError, OSError) as exc:
         p.error(str(exc))
     if not args.acknowledge_permission:
@@ -282,6 +295,11 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--title applies to an exact manual interval or a rerender")
     if args.sound_cues is not None:
         p.error("--sound-cues applies to an exact manual interval or a rerender")
+    if args.trial_dialogue and (args.story_local is None or not args.evolution_embeddings):
+        p.error("--trial-dialogue requires --story-local and --evolution-embeddings")
+    if args.story_local is not None or args.story_folder is not None:
+        if not requirements or requirements.mode != "STORY":
+            p.error("Local and offline story review require --count-mode STORY")
     evolution = evolution_provider = None
     if args.engine == "evolution":
         from .evolution import EvolutionConfig
@@ -301,6 +319,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.evolution_director_model:
                 evolution_provider = CodexCLI(args.evolution_director_model)
+            elif args.story_local is not None:
+                from .story_provider import LocalDirector
+                evolution_provider = LocalDirector(args.story_local, embeddings=args.evolution_embeddings if args.trial_dialogue else None)
+            elif args.story_folder is not None:
+                from .story_provider import ReviewFolder
+                evolution_provider = ReviewFolder(args.story_folder)
         except ValueError as exc:
             p.error(str(exc))
     try:

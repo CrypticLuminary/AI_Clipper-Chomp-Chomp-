@@ -15,8 +15,7 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
-            if server.manager.active:
-                server.manager.stop_tree(server.manager.active)
+            server.manager.shutdown()
 
 
 if __name__ == "__main__":

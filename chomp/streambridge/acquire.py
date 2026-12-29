@@ -12,7 +12,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from ..artifacts import artifact_key, artifact_lock, digest_file, source_identity, staged_file, write_json
-from ..media import exec_checked, probe
+from ..media import duration_on_source_clock, exec_checked, probe
 from .network import media_target, open_media
 from .platforms import Twitch, inspect
 from .source import BridgeError, Source, resolve
@@ -132,7 +132,7 @@ def verify_local(path: Path, *, remote: bool = False, transport_only: bool = Fal
                                 "-format_whitelist", "mpegts" if transport_only else "mov,matroska,webm,mpegts,avi", "-show_streams",
                                 "-show_format", "-of", "json", str(path)], timeout=45)
             data = json.loads(res.stdout)
-            duration = round(float(data["format"]["duration"]) * 1000)
+            duration = duration_on_source_clock(data)
             media = {"duration_ms": duration, "streams": data["streams"]}
         else:
             media = probe(path)
@@ -224,9 +224,12 @@ def _cache_file(root: Path, key: str) -> Path:
 
 def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
             media_file: Path | None = None, media_url: str | None = None, twitch_download: bool = False, youtube_download: bool = False,
-            portrait: bool = False, expected_sha256: str | None = None, limits: Limits = Limits(),
+            portrait: bool = False, expected_sha256: str | None = None, limits: Limits = Limits(), youtube_quality: str = "1080",
             job_id: str | None = None, progress=lambda state: None, youtube=None, twitch=None, opener=open_media) -> Acquired:
     assert_permission(rights_ref, confirmed)
+    from .youtube import QUALITIES
+    if youtube_quality not in QUALITIES:
+        raise BridgeError("invalid_quality", "Choose a supported YouTube source quality.")
     if sum((media_file is not None, media_url is not None, twitch_download, youtube_download)) > 1 or (portrait and not twitch_download):
         raise BridgeError("invalid_acquisition", "Choose one acquisition method. Portrait requires a Twitch clip download.")
     if expected_sha256:
@@ -275,7 +278,7 @@ def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
             if twitch_download:
                 url = (twitch or Twitch.from_env()).download(source, portrait=portrait)
                 media_target(url, native=True)
-            key = artifact_key(["acquisition/1", source.platform, source.source_id, method, portrait,
+            key = artifact_key(["acquisition/2", source.platform, source.source_id, method, portrait, youtube_quality if youtube_download else None,
                                 expected_sha256, sha256(url.encode()).hexdigest() if not (twitch_download or youtube_download) else None])
             receipt = jobs.root / "receipts" / f"{key}.json"
             with artifact_lock(jobs.root / "locks" / f"{key}.lock", timeout=5):
@@ -302,7 +305,7 @@ def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
 
                         if youtube_download:
                             from .youtube import download
-                            actual = download(source, pending, limits, expected_sha256, notify, cancel)
+                            actual = download(source, pending, limits, expected_sha256, notify, cancel, youtube_quality)
                         else:
                             actual, _ = transfer(url, pending, limits, native=twitch_download, expected=expected_sha256,
                                                  progress=notify, cancel=cancel, opener=opener)

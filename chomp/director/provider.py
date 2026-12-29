@@ -197,7 +197,10 @@ class CodexCLI:
                 report.status = "unexpected_tool_use"
             elif result.returncode:
                 combined = (stdout + stderr).casefold()
-                if re.search(r"\b429\b|usage limit|rate limit|quota", combined):
+                if ("failed to initialize in-process app-server client" in combined
+                        and ("access is denied" in combined or "permission denied" in combined)):
+                    report.status = "provider_unavailable"
+                elif re.search(r"\b429\b|usage limit|rate limit|quota", combined):
                     report.status = "quota_blocked"
                 elif "model is not supported" in combined or "model is unavailable" in combined:
                     report.status = "model_unavailable"

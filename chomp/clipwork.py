@@ -176,17 +176,36 @@ def create_clip(
         warnings.append("Confirm the selected gameplay region retains essential action and HUD elements")
     framing_warnings = list(dict.fromkeys(warnings))
 
-    if title is None and shorts_style:
+    closing_cta = requirements.closing_cta.strip() if requirements else ""
+    if requirements and requirements.onscreen_title:
+        burn_hook = True
+    if title is None and (shorts_style or burn_hook):
         title = quote_title(transcript, start_ms, end_ms)
         if title:
             title_source = "transcript_quote"
+    card = None
+    if requirements and requirements.cast_directory and burn_hook:
+        from .cast import identify_card, campaign_title
+        card = identify_card(requirements.cast_directory, source, start_ms, end_ms)
+        if not card:
+            warnings.append("No unique cast card confirmed. Verify the creator-first title and cast tag.")
+        if title_source != "editor":
+            title = campaign_title(transcript,start_ms,end_ms,card,title)
+            title_source = "cast_card_and_dialogue" if card else "transcript_quote"
     if title is not None:
         title = validate_title(title)
-    captions = (_caption_override(captions_override, end_ms - start_ms, shorts_style=shorts_style) if captions_override else
-                build_captions(transcript, start_ms, end_ms, duration_ms))
+    if burn_hook and not title:
+        warnings.append("An opening title is missing. Add a specific title in Edit before posting.")
     if requirements and not requirements.captions:
         captions = CaptionResult("", 0, "disabled", ())
+    elif captions_override:
+        captions = _caption_override(captions_override, end_ms - start_ms, shorts_style=shorts_style)
+    else:
+        captions = build_captions(transcript, start_ms, end_ms, duration_ms, portrait=height>width)
     warnings.extend(captions.warnings)
+    if requirements and requirements.mode == "STORY" and transcript:
+        from .dialogue import edge_warnings
+        warnings.extend(edge_warnings(transcript, start_ms, end_ms))
     if not captions.count and (not requirements or requirements.captions):
         warnings.append("No captions for this interval. Confirm whether speech requires subtitles.")
     if cues_in_range(sound_cues, start_ms, end_ms):
@@ -210,8 +229,15 @@ def create_clip(
         "transcript_sha256": transcript_sha256, "width": width, "height": height, "profile": profile,
         "shorts_style": shorts_style,
         "title": title, "title_source": title_source if title else None, "burn_hook": burn_hook,
+        "cast_card": card,
         "human_review_required": True, "fit_facecam": framing.fit_facecam,
     }
+    if captions.timing == "disabled" and captions_override:
+        # Keep a private copy for future edits, never pass it to the renderer
+        # or publish it as an active subtitle track.
+        retained = work / "retained-captions.srt"
+        retained.write_bytes(captions_override.read_bytes())
+        plan["retained_caption_sha256"] = digest_file(retained)
     if source_link is not None:
         plan["source_link"] = source_link
     if requirements:
@@ -234,7 +260,7 @@ def create_clip(
     if render:
         mp4 = work / mp4_name
         shot_plan = shot_evidence = None
-        if (shorts_style and disposition != "NEEDS_FRAMING" and not burn_hook and not sound_cues
+        if (shorts_style and disposition != "NEEDS_FRAMING" and not burn_hook and not closing_cta and not sound_cues
                 and audio_profile == "original" and (not requirements or requirements.hardware != "gpu")
                 and find_spec("jsonschema") is not None):
             from .shotcomposer.framing_adapter import framing_shots
@@ -250,6 +276,8 @@ def create_clip(
                        **({"shot_plan": shot_plan, "shot_evidence": shot_evidence} if shot_plan else {"segments": segments}),
                        caption_position=caption_position, audio_profile=audio_profile, shorts=shorts_style,
                        hook=title if burn_hook else None, sound_cues=sound_cues,
+                       **({"closing_cta":closing_cta} if closing_cta else {}),
+                       **({"caption_theme": requirements.caption_style} if requirements and requirements.caption_style!="classic" else {}),
                        **({"prefer_nvenc": True} if requirements and requirements.hardware == "gpu" else {}))
         if shot_plan is not None:
             plan["shot_render_report"] = rendered
@@ -279,7 +307,11 @@ def create_clip(
         "edit_spec": str(published / edit_name),
         "captions_srt": str(published / srt_name) if srt else None,
         **({"media_duration_ms": measured_duration, "width": width, "height": height, "encoder": encoder} if requirements else {}),
+        "transcript_excerpt": " ".join(
+            s.text for s in transcript if start_ms <= s.start_ms and s.end_ms <= end_ms
+        )[:500],
         "caption_cues": captions.count, "caption_timing": captions.timing, "audio_mean_dbfs": mean,
+        "has_caption_edits": captions.timing == "editor_supplied" or "retained_caption_sha256" in plan,
         "audio_warning": audio_warning, "loudness": loudness, "review_status": "pending",
         "visual_disposition": disposition,
         "visual_renderer": "shotcomposer" if render and plan.get("shot_plan") else "layout_segments" if render else None,
@@ -290,6 +322,9 @@ def create_clip(
         "layout": layout, "facecam_roi_px": use_roi, "gameplay_roi_px": plan["gameplay_roi_px"],
         "audio_stream": audio_stream, "fit_facecam": framing.fit_facecam,
         "title": title, "title_source": title_source if title else None,
+        "cast_card": card,
+        "onscreen_title": title if render and burn_hook else None,
+        "closing_cta": closing_cta if render else "",
         **({"facecam_detection": framing.detection} if framing.detection else {}),
         **({"subject_id": framing.subject_tracking["subject_id"]} if framing.subject_tracking else {}),
     }

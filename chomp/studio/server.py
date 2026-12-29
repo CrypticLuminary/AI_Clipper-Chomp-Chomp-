@@ -4,6 +4,8 @@ from __future__ import annotations
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import base64
+import binascii
 import mimetypes
 import os
 from importlib.util import find_spec
@@ -15,17 +17,19 @@ from threading import BoundedSemaphore
 from urllib.parse import parse_qs, unquote, urlsplit
 from zipfile import ZIP_STORED, ZipFile
 
-from ..artifacts import artifact_key, artifact_lock, staged_file
+from ..artifacts import artifact_key, artifact_lock, digest_file, staged_file, write_text
+from ..local_runtime import installed
 from ..clipcontrol import ClipControl
 from ..director.evidence import extract_frame
 from ..media import probe
 from ..reframe import oriented_size
 from ..streambridge.platforms import inspect
 from ..streambridge.source import BridgeError, embed, resolve
-from .jobs import ID, Manager, RESERVE, read, safe_path
+from .jobs import ID, Manager, RESERVE, read, safe_path, verified_preview
+from .local_recording import LocalRecordings
 
 STATIC = Path(__file__).with_name("static")
-_PATTERN = re.compile(r"/api/jobs/([0-9a-f]{32})(?:/(retry|cancel|clips|zip)(?:/(100|[1-9][0-9]?)/(play|download|revise|feedback|frame))?)?\Z")
+_PATTERN = re.compile(r"/api/jobs/([0-9a-f]{32})(?:/(retry|cancel|clips|zip|approved-zip)(?:/(500|[1-4][0-9]{2}|[1-9][0-9]?)/(play|download|revise|feedback|frame|inspect))?)?\Z")
 _SECURITY = ("default-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; "
              "img-src 'self' blob: https://i.ytimg.com https://*.twitchcdn.net https://*.jtvnw.net; "
              "frame-src https://www.youtube.com https://player.twitch.tv https://clips.twitch.tv; "
@@ -38,7 +42,9 @@ class StudioServer(ThreadingHTTPServer):
     def __init__(self, port, root):
         self.manager = Manager(root)
         self.token = secrets.token_urlsafe(32)
+        self.recordings = LocalRecordings()
         self.upload_limit = BoundedSemaphore(1)
+        self.inspection_limit = BoundedSemaphore(1)
         super().__init__(("127.0.0.1", port), StudioHandler)
 
 
@@ -73,10 +79,10 @@ class StudioHandler(BaseHTTPRequestHandler):
     def data(self, value, status=200):
         self.response(json.dumps(value, ensure_ascii=True, allow_nan=False).encode(), status)
 
-    def body(self):
+    def body(self, limit=65_536):
         length = self.content_length()
-        if not 0 < length <= 65_536 or self.headers.get_content_type() != "application/json":
-            raise ValueError("Send JSON no larger than 64 KiB")
+        if not 0 < length <= limit or self.headers.get_content_type() != "application/json":
+            raise ValueError("Invalid JSON request or request too large")
         result = json.loads(self.rfile.read(length))
         if not isinstance(result, dict):
             raise ValueError("Send a JSON object")
@@ -133,6 +139,9 @@ class StudioHandler(BaseHTTPRequestHandler):
         store = manager.store
         if not mutate and path == "/api/session":
             return self.data({"token": self.server.token, "presets": store.presets(), "capabilities": {
+                "original_picker": os.name=="nt" and find_spec("tkinter") is not None,
+                "copy_budget": max(0,disk_usage(store.root).free-RESERVE),
+                "local_story": installed(),
                 "youtube": bool(find_spec("yt_dlp") or which("yt-dlp")),
                 "javascript": bool(which("deno") or which("node")),
                 "codex": bool(which("codex")),
@@ -140,12 +149,35 @@ class StudioHandler(BaseHTTPRequestHandler):
                 "yolox": Path(os.getenv("CHOMP_YOLOX", "models/yolox_s.onnx")).is_file(),
             }})
         if not mutate and path == "/api/jobs":
-            return self.data({"jobs": [store.public(row) for row in store.list()][:100]})
+            return self.data({"jobs":store.history()})
+        if mutate and path == "/api/choose-recording":
+            if self.body() or os.name!="nt":
+                raise ValueError("Choose an original from the Windows desktop picker.")
+            return self.data({"recording": self.server.recordings.pick()})
         if mutate and path == "/api/presets":
             data = self.body()
             return self.data({"presets": store.save_preset(data["name"], data["requirements"])}, 201)
         if mutate and path == "/api/requirements":
             return self.data(ClipControl.parse(self.body()).public())
+        if mutate and path == "/api/campaign-documents":
+            from .campaign_import import extract_documents
+            request = self.body(limit=14 * 1024 * 1024)
+            docs = request.get("documents")
+            if not isinstance(docs, list) or not 1 <= len(docs) <= 10:
+                raise ValueError("Choose between one and ten campaign documents.")
+            try:
+                files = [(row["name"], base64.b64decode(row["data"], validate=True)) for row in docs]
+            except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+                raise ValueError("Invalid campaign document data") from exc
+            if any(not isinstance(name, str) or len(name) > 255 for name, _ in files):
+                raise ValueError("Invalid campaign document name")
+            return self.data(extract_documents(files))
+        if mutate and path == "/api/campaign-import":
+            from .campaign_import import extract, import_page
+            request = self.body()
+            if bool(request.get("url")) == bool(request.get("brief")):
+                raise ValueError("Provide a campaign URL or a pasted brief.")
+            return self.data(import_page(request["url"]) if request.get("url") else extract(request["brief"]))
         if mutate and path == "/api/source":
             request = self.body()
             source = resolve(request["source"])
@@ -166,8 +198,14 @@ class StudioHandler(BaseHTTPRequestHandler):
             finally:
                 self.server.upload_limit.release()
             return self.data(result, 201)
+        if mutate and path == "/api/batch":
+            return self.data({"jobs":manager.start_many(self.body())}, 202)
         if mutate and path == "/api/jobs":
-            return self.data(manager.start(self.body()), 202)
+            spec = self.body()
+            if "original_key" in spec:
+                selection = self.server.recordings.lookup(spec.pop("original_key"))
+                return self.data(manager.start(spec, selection=selection),202)
+            return self.data(manager.start(spec), 202)
         match = _PATTERN.fullmatch(path)
         if not match:
             raise FileNotFoundError("Endpoint not found")
@@ -177,21 +215,33 @@ class StudioHandler(BaseHTTPRequestHandler):
         if mutate and action in {"retry", "cancel"}:
             self.body()
             return self.data((manager.retry if action == "retry" else manager.cancel)(job), 202)
-        if not mutate and action == "zip":
-            target = self.zip(job, store)
-            return self.file(target, download="chomp-clips.zip", media_type="application/zip")
+        if not mutate and not index and action in {"zip","approved-zip"}:
+            approved = action=="approved-zip"
+            target = self.zip(job, store, approved=approved)
+            name = "chomp-approved.zip" if approved else "chomp-clips.zip"
+            return self.file(target, download=name, media_type="application/zip")
         if not mutate and action == "clips" and not index:
             return self.data(store.clips(job))
         if action != "clips" or not index:
             raise FileNotFoundError("Endpoint not found")
         index = int(index)
+        if mutate and clip_action == "inspect":
+            from .video_review import inspect_clip
+            self.body()
+            if not self.server.inspection_limit.acquire(blocking=False):
+                raise ValueError("Another video is being checked.")
+            try:
+                return self.data(inspect_clip(store,job,index))
+            finally:
+                self.server.inspection_limit.release()
         if mutate and clip_action == "revise":
             return self.data(manager.revise(job, index, **self.body()), 202)
         if mutate and clip_action == "feedback":
             return self.data(store.feedback(job, index, **self.body()), 201)
         if not mutate and clip_action in {"play", "download"}:
             row = store.clip(job, index)
-            asset = safe_path(store.root, row["preview"])
+            asset = (verified_preview(store.root, row) if clip_action == "download"
+                     else safe_path(store.root, row["preview"]))
             return self.file(asset, download=f"chomp-clip-{index:02d}.mp4" if clip_action == "download" else None)
         if not mutate and clip_action == "frame":
             row = store.clip(job, index)
@@ -216,26 +266,47 @@ class StudioHandler(BaseHTTPRequestHandler):
         raise FileNotFoundError("Endpoint not found")
 
     @staticmethod
-    def zip(jid, store):
-        rows = store.clips(jid)["clips"]
-        assets = [(row["index"], safe_path(store.root, store.clip(jid, row["index"])["preview"]))
+    def zip(jid, store, *, approved=False):
+        rows = store.clips(jid, private=True)["clips"]
+        if approved:
+            rows = [r for r in rows if r["has_video"] and (r.get("feedback") or {}).get("decision")=="approve"]
+            if not rows:
+                raise ValueError("Approve a current video before downloading approved clips.")
+        assets = [(row["index"], safe_path(store.root, row.pop("_preview")))
                   for row in rows if row["has_video"]]
         if not assets:
             raise FileNotFoundError("No videos have been rendered")
         folder = store.folder(jid)
-        key = artifact_key([(i, str(path), path.stat().st_size, path.stat().st_mtime_ns) for i, path in assets])[:16]
-        destination = folder / "clips.zip"
+        cfg = read(folder/"request.json") if (folder/"request.json").exists() else {}
+        subtitles = [(row["index"],row["_srt"]) for row in rows if cfg.get("campaign") and "_srt" in row]
+        if cfg.get("campaign"):
+            from .campaign import verify_export
+            by_index = {row["index"]:row for row in rows}
+            for i,video in assets:
+                verify_export(store.root,by_index[i],video)
+        else:
+            for row, (_, video) in zip((r for r in rows if r["has_video"]), assets, strict=True):
+                verified_preview(store.root, {"preview": video, "artifact_sha256": row["_hashes"]})
+        key = artifact_key(["studio-zip-8",approved,cfg.get("campaign"),
+                            [r.get("_hashes") for r in rows],
+                            [(r.get("overlay_check"),r.get("video_review")) for r in rows], *[(i, str(path), path.stat().st_size, path.stat().st_mtime_ns) for i, path in assets+subtitles]])[:16]
+        destination = folder / ("approved.zip" if approved else "clips.zip")
         with artifact_lock(folder / ".zip.lock", timeout=20):
-            stamp = folder / "zip-key.txt"
-            if not (destination.is_file() and stamp.is_file() and stamp.read_text() == key):
-                if disk_usage(folder).free < sum(path.stat().st_size for _, path in assets) + RESERVE:
+            stamp = folder / ("approved-key.txt" if approved else "zip-key.txt")
+            if not (destination.is_file() and stamp.is_file()
+                    and stamp.read_bytes() == f"{key}:{digest_file(destination)}".encode()):
+                if disk_usage(folder).free < sum(path.stat().st_size for _, path in assets+subtitles) + RESERVE:
                     raise ValueError("Insufficient free disk space for a ZIP download")
                 with staged_file(destination) as pending:
                     with ZipFile(pending, "w", compression=ZIP_STORED) as archive:
-                        for i, path in assets:
-                            archive.write(path, f"chomp-clip-{i:02d}.mp4")
+                        if cfg.get("campaign"):
+                            from .campaign import bundle
+                            bundle(archive,cfg,rows,assets)
+                        else:
+                            for i, path in assets:
+                                archive.write(path, f"chomp-clip-{i:02d}.mp4")
                     pending.replace(destination)
-                stamp.write_text(key)
+                write_text(stamp, f"{key}:{digest_file(destination)}")
         return destination
 
     def file(self, path, *, download=None, media_type="video/mp4"):
@@ -280,5 +351,4 @@ def serve(port, root):
         except KeyboardInterrupt:
             pass
         finally:
-            if server.manager.active:
-                server.manager.stop_tree(server.manager.active)
+            server.manager.shutdown()

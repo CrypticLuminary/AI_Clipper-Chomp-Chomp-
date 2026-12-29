@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 
 from ..clipcontrol import ClipControl
-from .jobs import Manager, read, safe_path
+from .jobs import Manager, read, verified_preview
 from .server import StudioHandler, serve
 
 
@@ -30,6 +30,8 @@ def command(group, argv):
     start.add_argument("--file", type=Path)
     start.add_argument("--transcript", type=Path)
     start.add_argument("--requirements", type=Path)
+    start.add_argument("--campaign-document", action="append", type=Path, default=[])
+    start.add_argument("--local-model", choices=("auto","4b","9b"))
     start.add_argument("--rights-ref", required=True)
     start.add_argument("--acknowledge-permission", action="store_true")
     start.add_argument("--media-url-env")
@@ -65,6 +67,8 @@ def command(group, argv):
             p.add_argument("--start-ms", type=int, required=True)
             p.add_argument("--end-ms", type=int, required=True)
             p.add_argument("--layout")
+            p.add_argument("--title")
+            p.add_argument("--cta")
             p.add_argument("--streamer-anchor", type=int, nargs=5, metavar=("MS", "X", "Y", "W", "H"))
             for which in ("facecam-roi", "gameplay-roi", "protected-hud-roi"):
                 p.add_argument("--" + which, type=int, nargs=4, metavar=("X", "Y", "W", "H"))
@@ -92,6 +96,16 @@ def command(group, argv):
                       "youtube_download": args.youtube_download, "twitch_download": args.twitch_download, "provider_model": args.provider_model,
                       "provider_confirmed": args.confirm_provider, "asr_model": args.asr_model,
                       "asr_device": args.asr_device, "timeout": args.timeout}
+            if args.campaign_document:
+                from .campaign_import import extract_documents,apply_video_settings
+                if len(args.campaign_document)>10 or sum(p.stat().st_size for p in args.campaign_document)>10*1024*1024:
+                    raise ValueError("Choose up to 10 documents and 10 MiB total")
+                result = extract_documents([(p.name,p.read_bytes()) for p in args.campaign_document])
+                config["campaign"] = result["profile"]
+                config["requirements"] = apply_video_settings(result, config["requirements"])
+            if args.local_model:
+                config.update(local_director=True,local_model=args.local_model)
+                config["requirements"].setdefault("mode","STORY")
             job = manager.start(config, trusted_local=True)
         elif args.action == "retry":
             job = manager.retry(args.job_id)
@@ -99,6 +113,7 @@ def command(group, argv):
             anchor = ({"at_ms": args.streamer_anchor[0], "face_roi": args.streamer_anchor[1:]}
                       if args.streamer_anchor else None)
             job = manager.revise(args.job_id, args.clip, start_ms=args.start_ms, end_ms=args.end_ms,
+                                 onscreen_title=args.title,closing_cta=args.cta,
                                  layout=args.layout, facecam_roi=args.facecam_roi, gameplay_roi=args.gameplay_roi,
                                  protected_hud_roi=args.protected_hud_roi, streamer_anchor=anchor)
         elif args.action == "validate":
@@ -121,7 +136,7 @@ def command(group, argv):
             if args.action == "zip":
                 path = StudioHandler.zip(args.job_id, store)
             else:
-                path = safe_path(store.root, store.clip(args.job_id, args.clip)["preview"])
+                path = verified_preview(store.root, store.clip(args.job_id, args.clip))
             with args.out.open("xb") as destination, path.open("rb") as source:
                 shutil.copyfileobj(source, destination)
             response = {"path": str(args.out.resolve())}

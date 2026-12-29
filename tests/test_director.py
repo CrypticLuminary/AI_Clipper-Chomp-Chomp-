@@ -131,7 +131,13 @@ def test_matched_request_supports_visual_candidates_without_transcript_or_chat(e
     assert len(provider.calls) == 2 and digest_file(source) == original
 
 
-def test_cli_restricts_tools_and_preserves_quota_status(monkeypatch):
+@pytest.mark.parametrize("error, status", [
+    ("HTTP 429: usage limit", "quota_blocked"),
+    ("Error: failed to initialize in-process app-server client: Access is denied. (os error 5)",
+     "provider_unavailable"),
+    ("Warning: Access is denied. (os error 5)\nHTTP 429: usage limit", "quota_blocked"),
+])
+def test_cli_restricts_tools_and_reports_failures(monkeypatch, error, status):
     monkeypatch.setattr("chomp.director.provider.shutil.which", lambda _: "codex.exe")
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-no-transport")
     invocations = []
@@ -145,10 +151,10 @@ def test_cli_restricts_tools_and_preserves_quota_status(monkeypatch):
         assert args[args.index("--sandbox") + 1] == "read-only"
         assert "shell_tool" in args and "unified_exec" in args and args[args.index("-a") + 1] == "never"
         assert kwargs["env"].get("OPENAI_API_KEY") is None
-        return CompletedProcess(args, 1, stdout="", stderr="HTTP 429: usage limit")
+        return CompletedProcess(args, 1, stdout="", stderr=error)
 
     monkeypatch.setattr("chomp.director.provider.subprocess.run", run)
     result = CodexCLI("fixture", timeout=15).complete("evidence", [])
-    assert result.status == "quota_blocked"
+    assert result.status == status
     assert result.cli_version == "codex-cli fixture"
     assert len(invocations) == 1

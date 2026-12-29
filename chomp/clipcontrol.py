@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 import re
 
-MAX_CLIPS = 100
+MAX_CLIPS = 500
 RESOLUTIONS = (540, 720, 1080)
 ASPECTS = ("9:16", "16:9", "1:1")
 LAYOUTS = ("shorts", "fit", "letterbox", "facecam-gameplay", "gameplay-only")
@@ -29,8 +29,15 @@ class ClipControl:
     resolution: int = 540
     container: str = "mp4"
     codec: str = "h264"
-    captions: bool = True
+    captions: bool = False
+    dialogue_only: bool = False
+    cast_directory: tuple[str, ...] = ()
+    onscreen_title: bool = False
+    closing_cta: str = ""
+    alternate_ctas: tuple[str, ...] = ()
     caption_position: str = "lower"
+    caption_style: str = "classic"
+    cue: str = "off"
     audio_profile: str = "original"
     audio_stream: int = 0
     layout: str = "shorts"
@@ -53,10 +60,28 @@ class ClipControl:
     use_yolox: bool = False
 
     def __post_init__(self):
+        from .finishing import STYLES, TONES
+        if type(self.onscreen_title) is not bool or not isinstance(self.closing_cta,str):
+            raise ValueError("Invalid on-screen title or CTA")
+        if len(self.closing_cta)>72 or any(ord(c)<32 or c in "{}\\" for c in self.closing_cta):
+            raise ValueError("Use plain CTA text up to 72 characters")
+        if (not isinstance(self.cast_directory,(list,tuple)) or len(self.cast_directory)>100 or
+                any(not isinstance(x,str) or len(x)>100 for x in self.cast_directory)):
+            raise ValueError("Invalid campaign cast directory")
+        if type(self.dialogue_only) is not bool or self.dialogue_only and (self.mode!="STORY" or self.use_yolox):
+            raise ValueError("Dialogue-only review requires Complete stories with object scanning off")
+        if (not isinstance(self.alternate_ctas,(list,tuple)) or len(self.alternate_ctas)>9
+                or any(not isinstance(t,str) or not t.strip() or len(t)>72 or any(ord(c)<32 or c in "{}\\" for c in t)
+                       for t in self.alternate_ctas)):
+            raise ValueError("Use up to nine plain-text CTA alternatives")
+        if self.caption_style not in STYLES or self.cue not in ("off","auto",*TONES):
+            raise ValueError("Unknown caption or sound preset")
+        if self.cue == "auto" and self.mode != "STORY":
+            raise ValueError("Contextual sound requires Complete stories")
         for name, lo, hi in (
             ("clips", 0, MAX_CLIPS), ("min_ms", 1000, 60000), ("max_ms", 1000, 60000),
             ("campaign_min_ms", 1000, 60000), ("campaign_max_ms", 1000, 60000),
-            ("audio_stream", 0, 63), ("proposals_per_hour", 1, 240), ("reasoning_seconds", 10, 3600),
+            ("audio_stream", 0, 63), ("proposals_per_hour", 1, 240), ("reasoning_seconds", 10, 36000 if self.mode == "STORY" else 3600),
         ):
             val = getattr(self, name)
             if type(val) is not int or not lo <= val <= hi:
@@ -69,9 +94,9 @@ class ClipControl:
             raise ValueError("Preferred duration must lie within the requested duration range")
         if type(self.allow_overlap) is not bool or type(self.use_yolox) is not bool:
             raise ValueError("Overlap and YOLOX settings must be Boolean")
-        if self.use_yolox and self.mode != "EXACT":
-            raise ValueError("YOLOX evidence requires an exact batch")
-        if self.mode not in {"EXACT", "TARGET", "UP_TO"} or self.aspect not in ASPECTS or self.resolution not in RESOLUTIONS:
+        if self.use_yolox and not self.batch:
+            raise ValueError("YOLOX evidence requires a completed batch")
+        if self.mode not in {"EXACT", "STORY", "TARGET", "UP_TO"} or self.aspect not in ASPECTS or self.resolution not in RESOLUTIONS:
             raise ValueError("Choose a supported count mode, aspect ratio, and resolution")
         if self.container != "mp4" or self.codec != "h264":
             raise ValueError("The supported output is MP4 with H.264 video and AAC audio")
@@ -108,8 +133,13 @@ class ClipControl:
                 raise ValueError("Source range must use nonnegative integer milliseconds")
         if self.source_end_ms is not None and self.source_end_ms - (self.source_start_ms or 0) < lo:
             raise ValueError("Requested source range is shorter than the effective minimum")
-        if self.reasoning_calls is not None and (type(self.reasoning_calls) is not int or not 2 <= self.reasoning_calls <= 120):
-            raise ValueError("Reasoning calls must be an integer from 2 to 120")
+        max_calls = 600 if self.mode == "STORY" else 120
+        if self.reasoning_calls is not None and (type(self.reasoning_calls) is not int or not 2 <= self.reasoning_calls <= max_calls):
+            raise ValueError(f"Reasoning calls must be an integer from 2 to {max_calls}")
+
+    @property
+    def batch(self):
+        return self.mode in {"STORY", "EXACT"}
 
     @property
     def bounds(self):
@@ -130,7 +160,7 @@ class ClipControl:
 
     @property
     def calls(self):
-        return self.reasoning_calls if self.reasoning_calls is not None else min(120, max(8, self.clips * 4 + 4))
+        return self.reasoning_calls if self.reasoning_calls is not None else min(600 if self.mode == "STORY" else 120, max(8, self.clips * 4 + 4))
 
     def source_range(self, duration_ms):
         start = self.source_start_ms or 0
@@ -167,7 +197,7 @@ class ClipControl:
     def export_summary(self, produced: int, decisions=()):
         from collections import Counter
         return {"mode": self.mode, "requested": self.clips, "produced": produced,
-                "shortfall": max(0, self.clips - produced) if self.mode in {"TARGET", "EXACT"} else None,
+                "shortfall": max(0, self.clips - produced) if self.mode in {"TARGET", "EXACT", "STORY"} else None,
                 "explanation": ("The available distinct candidates did not meet the configured editorial, duration, or processing requirements."
-                                if self.mode in {"TARGET", "EXACT"} and produced < self.clips else None),
+                                if self.mode in {"TARGET", "EXACT", "STORY"} and produced < self.clips else None),
                 "decisions": dict(Counter(decisions))}

@@ -1,0 +1,106 @@
+{
+  "schema_version": "1.0",
+  "profile_id": "manual-draft",
+  "revision": 1,
+  "status": "draft",
+  "campaign": {
+    "provider": null,
+    "campaign_id": null,
+    "bounty_id": null,
+    "canonical_url": null,
+    "title": null,
+    "operator": null,
+    "creators": [],
+    "sponsors": [],
+    "type": "unknown",
+    "state": "unknown",
+    "start_at": null,
+    "end_at": null,
+    "retrieved_at": null
+  },
+  "sources": [],
+  "assets": [],
+  "rules": [
+    {
+      "id": "source-01",
+      "target": "source.allowed_intervals",
+      "operator": "within_intervals",
+      "value": null,
+      "severity": "hard",
+      "stages": [
+        "source"
+      ],
+      "verification": "mixed",
+      "scope": {},
+      "state": "unknown",
+      "evidence": [],
+      "when": null,
+      "unit": "ms",
+      "notes": "Placeholder only; replace or remove after checking the actual brief. No requirement is asserted."
+    },
+    {
+      "id": "video-01",
+      "target": "video.duration_ms",
+      "operator": "between",
+      "value": null,
+      "severity": "hard",
+      "stages": [
+        "render",
+        "qa"
+      ],
+      "verification": "mixed",
+      "scope": {},
+      "state": "unknown",
+      "evidence": [],
+      "when": null,
+      "unit": "ms",
+      "notes": "Placeholder only; replace or remove after checking the actual brief. No requirement is asserted."
+    },
+    {
+      "id": "ai-01",
+      "target": "ai.auto_editing",
+      "operator": "required",
+      "value": null,
+      "severity": "hard",
+      "stages": [
+        "import",
+        "human"
+      ],
+      "verification": "human",
+      "scope": {},
+      "state": "unknown",
+      "evidence": [],
+      "when": null,
+      "unit": null,
+      "notes": "Placeholder only; replace or remove after checking the actual brief. No requirement is asserted."
+    },
+    {
+      "id": "post-01",
+      "target": "post.hashtags",
+      "operator": "contains_all",
+      "value": null,
+      "severity": "hard",
+      "stages": [
+        "publish",
+        "tracking"
+      ],
+      "verification": "mixed",
+      "scope": {},
+      "state": "unknown",
+      "evidence": [],
+      "when": null,
+      "unit": null,
+      "notes": "Placeholder only; replace or remove after checking the actual brief. No requirement is asserted."
+    }
+  ],
+  "unresolved_questions": [
+    "Import the official campaign brief and applicable platform policies.",
+    "Confirm source permissions, intervals, allowed tool use, account eligibility and posting rules."
+  ],
+  "approval": {
+    "approved_by": null,
+    "approved_at": null,
+    "evidence_snapshot_sha256": null
+  },
+  "local_defaults": {}
+}
