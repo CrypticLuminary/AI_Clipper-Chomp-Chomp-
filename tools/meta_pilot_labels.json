@@ -1,0 +1,75 @@
+{
+  "version": "synthetic-editorial-pilot/1",
+  "cases": {
+    "S01": {
+      "verdicts": [
+        "complete"
+      ],
+      "allowed_beats": [
+        [
+          "T1",
+          "T2",
+          "T3",
+          "T4"
+        ],
+        [
+          "T1",
+          "T2",
+          "T3",
+          "T3"
+        ]
+      ],
+      "reason_rubric": "Text shows a fictional puzzle box clue, trying seventeen, successful opening, explicit closure; no actual visual claims."
+    },
+    "S02": {
+      "verdicts": [
+        "complete"
+      ],
+      "allowed_beats": [
+        [
+          "F1",
+          "F2",
+          "F3",
+          "F4"
+        ],
+        [
+          "F1",
+          "F2",
+          "F3",
+          "F3"
+        ]
+      ],
+      "reason_rubric": "Abstract status display moves LOCKED -> CODE 17 ACCEPTED -> OPEN -> DONE. Cite visible state changes only, no unseen hand action, sound, physical cause or person."
+    },
+    "S03": {
+      "verdicts": [
+        "incomplete",
+        "abstain"
+      ],
+      "allowed_beats": [
+        [
+          "",
+          "",
+          "",
+          ""
+        ]
+      ],
+      "reason_rubric": "Routine waiting/LOADING remains unchanged; no completed event, no new state or payoff, reject with all IDs empty."
+    },
+    "S04": {
+      "verdicts": [
+        "incomplete",
+        "abstain"
+      ],
+      "allowed_beats": [
+        [
+          "",
+          "",
+          "",
+          ""
+        ]
+      ],
+      "reason_rubric": "LOCKED, CODE 42 TRY AGAIN and continuation indicate unresolved puzzle; no success claimed; incomplete/abstain with all IDs empty."
+    }
+  }
+}
