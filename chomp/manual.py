@@ -163,7 +163,7 @@ def render_manual_preview(
             }
             if source_link is not None:
                 report["source_link"] = source_link
-            review_page(stage / "review.html", [report], "Chomp-Chomp clip review")
+            review_page(stage / "review.html", [report], "Chomp-Chomp clip review", transcript=transcript)
             write_json(stage / manifest.name, report)
             if output.exists():
                 raise FileExistsError(f"An incomplete job already exists at {output}. Choose a new output folder.")

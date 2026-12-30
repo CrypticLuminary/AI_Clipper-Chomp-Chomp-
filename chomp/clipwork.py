@@ -16,7 +16,7 @@ from .clipcontrol import ClipControl
 from .captions import CaptionResult, build_captions
 from .editorial import quote_title, validate_title
 from .framing import FramingPlan
-from .media import LayoutSegment, crop_position, exported_audio_level, exported_loudness, probe, render_preview, validate_roi
+from .media import LayoutSegment, crop_position, probe, render_preview, validate_roi
 from .models import TranscriptSegment, checked_span
 from .sound import SoundCue, cues_in_range
 
@@ -179,21 +179,35 @@ def create_clip(
     closing_cta = requirements.closing_cta.strip() if requirements else ""
     if requirements and requirements.onscreen_title:
         burn_hook = True
+    title_resolution = {"requested": bool(burn_hook), "input_title_present": bool(title),
+                        "input_title_source": title_source if title else None,
+                        "resolver": "direct_or_transcript_quote"}
     if title is None and (shorts_style or burn_hook):
         title = quote_title(transcript, start_ms, end_ms)
         if title:
             title_source = "transcript_quote"
     card = None
     if requirements and requirements.cast_directory and burn_hook:
-        from .cast import identify_card, campaign_title
+        from .cast import identify_card, campaign_title_resolution
         card = identify_card(requirements.cast_directory, source, start_ms, end_ms)
         if not card:
             warnings.append("No unique cast card confirmed. Verify the creator-first title and cast tag.")
+        title_resolution["creator_card_confirmed"] = bool(card)
         if title_source != "editor":
-            title = campaign_title(transcript,start_ms,end_ms,card,title)
+            chosen = campaign_title_resolution(transcript,start_ms,end_ms,card,title)
+            title = chosen.pop("title")
+            title_resolution.update(chosen, resolver="campaign_complete_quote")
             title_source = "cast_card_and_dialogue" if card else "transcript_quote"
+        else:
+            title_resolution["resolver"] = "editor_title"
     if title is not None:
         title = validate_title(title)
+    title_resolution.update(resolved=bool(title),
+                            resolved_title_source=title_source if title else None,
+                            rendered=False)
+    if "reason" not in title_resolution:
+        title_resolution["reason"] = ("resolved_title" if title else
+                                      "no_grounded_title" if burn_hook else "not_requested")
     if burn_hook and not title:
         warnings.append("An opening title is missing. Add a specific title in Edit before posting.")
     if requirements and not requirements.captions:
@@ -229,7 +243,7 @@ def create_clip(
         "transcript_sha256": transcript_sha256, "width": width, "height": height, "profile": profile,
         "shorts_style": shorts_style,
         "title": title, "title_source": title_source if title else None, "burn_hook": burn_hook,
-        "cast_card": card,
+        "title_resolution": title_resolution, "cast_card": card,
         "human_review_required": True, "fit_facecam": framing.fit_facecam,
     }
     if captions.timing == "disabled" and captions_override:
@@ -261,7 +275,7 @@ def create_clip(
         mp4 = work / mp4_name
         shot_plan = shot_evidence = None
         if (shorts_style and disposition != "NEEDS_FRAMING" and not burn_hook and not closing_cta and not sound_cues
-                and audio_profile == "original" and (not requirements or requirements.hardware != "gpu")
+                and audio_profile == "original"
                 and find_spec("jsonschema") is not None):
             from .shotcomposer.framing_adapter import framing_shots
 
@@ -274,32 +288,35 @@ def create_clip(
         rendered = render_preview(source, mp4, start_ms, end_ms, width, height,
                        captions_path=srt, audio_stream=audio_stream,
                        **({"shot_plan": shot_plan, "shot_evidence": shot_evidence} if shot_plan else {"segments": segments}),
-                       caption_position=caption_position, audio_profile=audio_profile, shorts=shorts_style,
+                       caption_position=caption_position, audio_profile=audio_profile, shorts=shorts_style, measure_audio=True,
                        hook=title if burn_hook else None, sound_cues=sound_cues,
                        **({"closing_cta":closing_cta} if closing_cta else {}),
                        **({"caption_theme": requirements.caption_style} if requirements and requirements.caption_style!="classic" else {}),
                        **({"prefer_nvenc": True} if requirements and requirements.hardware == "gpu" else {}))
+        inspection = rendered.pop("inspection")
         if shot_plan is not None:
             plan["shot_render_report"] = rendered
         if requirements and requirements.hardware == "gpu":
             encoder = (rendered or {}).get("encoder", "libx264")
             if encoder != "h264_nvenc":
-                warnings.append("NVIDIA encoding was unavailable. This clip used the CPU encoder.")
+                warnings.append("NVIDIA encoding did not produce a verified clip. This clip used the CPU encoder.")
         if requirements:
-            measured_duration = probe(mp4)["duration_ms"]
+            measured_duration = inspection["duration_ms"]
             lo, hi = requirements.bounds
             # The source interval is exact. Allow only normal frame/AAC mux quantization.
             if abs(measured_duration - (end_ms-start_ms)) > 100 or not lo - 100 <= measured_duration <= hi + 100:
                 raise RuntimeError("The encoded clip duration exceeds the requested tolerance")
-        measured = exported_audio_level(mp4)
+        measured = inspection["mean_dbfs"]
         mean = measured if math.isfinite(measured) else None
         audio_warning = mean is None or mean < -55
-        loudness = exported_loudness(mp4)
+        loudness = inspection["loudness"]
         if audio_warning:
             warnings.append("Export audio is very quiet or silent. Compare with the source.")
         if loudness["true_peak_dbtp"] is not None and loudness["true_peak_dbtp"] > -.2:
             warnings.append("Export audio true peak is near or above clipping")
         preview_hash = digest_file(mp4)
+        # Declared completed renderer input, not a visual OCR verification.
+        title_resolution["rendered"] = bool(burn_hook and title)
     write_json(work / edit_name, plan)
 
     return {
@@ -322,7 +339,7 @@ def create_clip(
         "layout": layout, "facecam_roi_px": use_roi, "gameplay_roi_px": plan["gameplay_roi_px"],
         "audio_stream": audio_stream, "fit_facecam": framing.fit_facecam,
         "title": title, "title_source": title_source if title else None,
-        "cast_card": card,
+        "title_resolution": title_resolution, "cast_card": card,
         "onscreen_title": title if render and burn_hook else None,
         "closing_cta": closing_cta if render else "",
         **({"facecam_detection": framing.detection} if framing.detection else {}),
@@ -330,7 +347,58 @@ def create_clip(
     }
 
 
-def review_page(path: Path, clips: list[dict], title: str) -> None:
+def _review_details(clip, candidate, transcript):
+    """Render unverified model explanations separately from source-clock evidence."""
+    start_ms, end_ms = candidate["start_ms"], candidate["end_ms"]
+    parts = []
+    reason = candidate.get("rationale")
+    if isinstance(reason, str) and reason.strip():
+        model_methods = {"batch_story", "batch_director", "evolution_director_verified", "grounded_semantic"}
+        label = ("Unverified model notes" if candidate.get("ranking_method") in model_methods
+                 else "Unverified selection notes")
+        parts.append(f"<details><summary>{label}</summary>"
+                     "<p>Check the footage before using this description.</p>"
+                     f"<p>{escape(reason)}</p></details>")
+
+    boundary = clip.get("boundary")
+    if (isinstance(boundary, dict) and boundary.get("method") in {"story", "director"}
+            and (boundary.get("start_ms"), boundary.get("end_ms")) == (start_ms, end_ms)):
+        refs = boundary.get("citations")
+        if isinstance(refs, (tuple, list)) and len(refs) == 4:
+            evidence = []
+            for role, ref in zip(("Setup", "Turning point", "Payoff", "Last beat"), refs):
+                if not isinstance(ref, (tuple, list)) or len(ref) != 3:
+                    continue
+                identifier, left, right = ref
+                if (not isinstance(identifier, str) or not re.fullmatch(r"[TF]\d+", identifier)
+                        or type(left) is not int or type(right) is not int
+                        or not start_ms <= left < right <= end_ms):
+                    continue
+                modality = "sampled frame" if identifier.startswith("F") else "speech"
+                evidence.append(f"<li>{role}: {escape(identifier)} ({modality}), "
+                                f"{left / 1000:.3f}-{right / 1000:.3f} s</li>")
+            if evidence:
+                parts.append("<details><summary>Model-selected boundary references</summary>"
+                             "<p>Source-clock times; the proposed roles are not independently verified.</p>"
+                             f"<ul>{''.join(evidence)}</ul></details>")
+
+    if transcript:
+        from .signals import contained_speech
+
+        quotes = []
+        for segment in contained_speech(list(transcript), start_ms, end_ms):
+            if start_ms <= segment.start_ms < segment.end_ms <= end_ms and segment.text.strip():
+                quotes.append(f"<li>{segment.start_ms / 1000:.3f}-{segment.end_ms / 1000:.3f} s: "
+                              f"{escape(segment.text)}</li>")
+        if quotes:
+            parts.append("<details><summary>Dialogue evidence (ASR, approximate)</summary>"
+                         "<p>Only text with timing contained in this interval. "
+                         "Check the original speech and meaning.</p>"
+                         f"<ul>{''.join(quotes)}</ul></details>")
+    return ''.join(parts)
+
+
+def review_page(path: Path, clips: list[dict], title: str, *, transcript=()) -> None:
     items = []
     for index, clip in enumerate(clips, 1):
         candidate = clip.get("candidate", clip)
@@ -341,7 +409,7 @@ def review_page(path: Path, clips: list[dict], title: str) -> None:
         preview = clip.get("preview")
         media = (f'<video controls preload="metadata" src="{quote(Path(preview).name)}"></video>'
                  if preview else '<p>Preview has not been rendered.</p>')
-        reasons = (f'<p>{escape(candidate["rationale"])}</p>' if candidate.get("rationale") else "")
+        reasons = _review_details(clip, candidate, transcript)
         captions = (f'<a href="{quote(Path(caption).name)}">Captions</a> · ' if caption else "")
         heading = escape(clip["title"]) if clip.get("title") else f"Clip {index}"
         items.append(f"<article>{media}<div><h2>{heading}</h2><p>{start:.2f}–{end:.2f} s</p>"

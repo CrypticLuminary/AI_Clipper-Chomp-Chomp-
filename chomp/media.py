@@ -20,7 +20,7 @@ from .sound import SoundCue, cues_in_range
 
 SAMPLE_RATE = 2000
 SOURCE_CLOCK_AUDIO_FILTER = "aresample=async=1:first_pts=0"
-RENDER_VERSION = 14
+RENDER_VERSION = 15
 LAYOUTS = {"facecam-gameplay", "gameplay-only", "fit", "letterbox"}
 Rectangle = tuple[int, int, int, int]
 
@@ -228,25 +228,57 @@ def scan_audio(path: Path, *, audio_stream: int = 0, hop_ms: int = 1000,
 def exported_audio_level(path: Path) -> float:
     result = exec_checked(["ffmpeg", "-hide_banner", "-nostdin", "-i", str(path),
                            "-map", "0:a:0", "-vn", "-af", "volumedetect", "-f", "null", "-"])
-    match = re.search(r"mean_volume:\s*(-?inf|-?\d+(?:\.\d+)?) dB", result.stderr)
+    return _parse_audio_mean(result.stderr)
+
+
+def _parse_audio_mean(stderr: str) -> float:
+    match = re.search(r"mean_volume:\s*(-?inf|-?\d+(?:\.\d+)?) dB\b", stderr)
     if match is None:
         raise RuntimeError("Unable to measure decoded export audio level")
-    return float(match.group(1))
+    value = float(match.group(1))
+    if value > 0 or math.isnan(value):
+        raise RuntimeError("Invalid decoded export audio level")
+    return value
 
 
 def exported_loudness(path: Path) -> dict:
     result = exec_checked(["ffmpeg", "-hide_banner", "-nostdin", "-i", str(path),
                            "-map", "0:a:0", "-vn", "-af", "loudnorm=print_format=json", "-f", "null", "-"])
-    match = re.search(r'\{\s*"input_i".*?\}', result.stderr, flags=re.DOTALL)
+    return _parse_loudness(result.stderr)
+
+
+def _parse_loudness(stderr: str) -> dict:
+    match = re.search(r'\{\s*"input_i".*?\}', stderr, flags=re.DOTALL)
     if not match:
         raise RuntimeError("Unable to measure decoded export loudness")
-    result_data = json.loads(match.group())
+    try:
+        result_data = json.loads(match.group())
+    except ValueError as exc:
+        raise RuntimeError("Unable to measure decoded export loudness") from exc
 
     def finite(key: str) -> float | None:
-        value = float(result_data[key])
+        try:
+            raw = result_data[key]
+            if type(raw) not in (str, int, float):
+                raise ValueError("Invalid metric type")
+            value = float(raw)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError("Invalid decoded export loudness") from exc
+        if math.isnan(value) or value == math.inf:
+            raise RuntimeError("Invalid decoded export loudness")
         return value if math.isfinite(value) else None
 
     return {"integrated_lufs": finite("input_i"), "true_peak_dbtp": finite("input_tp")}
+
+
+def inspect_export(path: Path, *, timeout: float) -> dict:
+    """Strictly decode video and selected export audio once; retain both original QA metrics."""
+    result = exec_checked(["ffmpeg", "-hide_banner", "-nostdin", "-v", "info", "-xerror",
+                           "-i", str(path), "-filter_complex",
+                           "[0:a:0]asplit=2[v][l];[v]volumedetect[vol];[l]loudnorm=print_format=json[loud]",
+                           "-map", "0:v:0", "-map", "[vol]", "-map", "[loud]", "-f", "null", "-"],
+                          timeout=timeout)
+    return {"mean_dbfs": _parse_audio_mean(result.stderr), "loudness": _parse_loudness(result.stderr)}
 
 
 def resolve_layout(layout: str, facecam_roi: Rectangle | None) -> str:
@@ -377,7 +409,7 @@ def render_preview(
     caption_theme: str = "classic",
     hook: str | None = None, closing_cta: str = "", sound_cues: tuple[SoundCue, ...] = (),
     shot_plan: dict | None = None, shot_evidence: dict | None = None,
-    prefer_nvenc: bool = False,
+    prefer_nvenc: bool = False, measure_audio: bool = False,
 ) -> dict | None:
     """Render one continuous audio program and return technical evidence for ShotPlans."""
     def file_version(path: Path) -> tuple[int, ...]:
@@ -621,55 +653,82 @@ def render_preview(
                 "-ar", "48000", "-ac", "2", "-disposition:a:0", "default",
                 "-movflags", "+faststart", str(staged)]
         timeout = max(60, (end_ms - start_ms) / 1000 * 12)
+        def verify_attempt():
+            rendered = probe(staged)
+            outvideo = next((s for s in rendered["streams"] if s.get("codec_type") == "video"), {})
+            if (outvideo.get("codec_name"), outvideo.get("width"), outvideo.get("height")) != ("h264", width, height):
+                raise RuntimeError("Rendered video did not pass H.264 portrait verification")
+            if not any(s.get("codec_type") == "audio" and s.get("codec_name") == "aac" for s in rendered["streams"]):
+                raise RuntimeError("Rendered clip is missing AAC audio")
+            expected = end_ms - start_ms
+            duration_tolerance = 150
+            shot_report = None
+            if compiled_shots is not None:
+                from .shotcomposer.contract import fraction
+                rate = fraction(shot_plan["canvas"]["fps"])
+                duration_tolerance = max(25, math.ceil(1000 / rate))
+                expected_frames = compiled_shots.report["requested_vs_realized_timing"][-1]["end_frame_exclusive"]
+                if outvideo.get("nb_frames") not in (None, "N/A", str(expected_frames), expected_frames):
+                    raise RuntimeError(f"Rendered {outvideo['nb_frames']} frames; ShotPlan needs {expected_frames}")
+                if outvideo.get("pix_fmt") != "yuv420p" or outvideo.get("sample_aspect_ratio") != "1:1":
+                    raise RuntimeError("Rendered video did not preserve the ShotPlan pixel format and aspect ratio")
+                shot_report = {**compiled_shots.report, "video_filtergraph": graph, "output_media": {
+                    "duration_ms": rendered["duration_ms"], "target_frame_count": expected_frames,
+                    "video": {k: outvideo.get(k) for k in ("codec_name", "width", "height", "pix_fmt",
+                                                            "sample_aspect_ratio", "avg_frame_rate",
+                                                            "time_base", "nb_frames", "duration")},
+                    "audio": [{k: s.get(k) for k in ("codec_name", "sample_rate", "channels", "start_time", "duration")}
+                              for s in rendered["streams"] if s.get("codec_type") == "audio"],
+                }}
+            if abs(rendered["duration_ms"] - expected) > duration_tolerance:
+                raise RuntimeError("Rendered clip has unexpected duration; verify source timestamps")
+            if outvideo.get("duration") not in (None, "N/A"):
+                if abs(float(outvideo["duration"]) * 1000 - expected) > duration_tolerance:
+                    raise RuntimeError("Rendered video ended early or ran past the clip")
+            inspection = None
+            if measure_audio:
+                inspection = {**inspect_export(staged, timeout=timeout), "duration_ms": rendered["duration_ms"]}
+            else:
+                exec_checked(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror",
+                              "-i", str(staged), "-f", "null", "-"], timeout=timeout)
+            return shot_report, inspection
+
         used_encoder = "libx264"
-        if prefer_nvenc and compiled_shots is None:
+        fallback_reason = None
+        if prefer_nvenc:
+            # The visual graph and source-clock audio program are identical for
+            # both encoders. A failed hardware attempt never promotes its file.
             left, right = args.index("-c:v"), args.index("-pix_fmt")
             hardware = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
                         "-cq", "20" if width >= 1080 else "23", "-b:v", "0"]
             try:
                 exec_checked([*args[:left], *hardware, *args[right:]], cwd=scratch, timeout=timeout)
-                used_encoder = "h264_nvenc"
             except RuntimeError:
+                fallback_reason = "nvenc_encode_failed"
+            else:
+                try:
+                    shot_report, inspection = verify_attempt()
+                except (RuntimeError, ValueError, FileNotFoundError):
+                    fallback_reason = "nvenc_verification_failed"
+                else:
+                    used_encoder = "h264_nvenc"
+            if fallback_reason is not None:
+                if compiled_shots is not None and file_version(source) != source_version:
+                    raise ValueError("Source changed during ShotPlan rendering")
                 exec_checked(args, cwd=scratch, timeout=timeout)
+                shot_report, inspection = verify_attempt()
         else:
             exec_checked(args, cwd=scratch, timeout=timeout)
-        rendered = probe(staged)
-        outvideo = next((s for s in rendered["streams"] if s.get("codec_type") == "video"), {})
-        if (outvideo.get("codec_name"), outvideo.get("width"), outvideo.get("height")) != ("h264", width, height):
-            raise RuntimeError("Rendered video did not pass H.264 portrait verification")
-        if not any(s.get("codec_type") == "audio" and s.get("codec_name") == "aac" for s in rendered["streams"]):
-            raise RuntimeError("Rendered clip is missing AAC audio")
-        expected = end_ms - start_ms
-        duration_tolerance = 150
-        shot_report = None
-        if compiled_shots is not None:
-            from .shotcomposer.contract import fraction
-
-            rate = fraction(shot_plan["canvas"]["fps"])
-            duration_tolerance = max(25, math.ceil(1000 / rate))
-            expected_frames = compiled_shots.report["requested_vs_realized_timing"][-1]["end_frame_exclusive"]
-            if outvideo.get("nb_frames") not in (None, "N/A", str(expected_frames), expected_frames):
-                raise RuntimeError(f"Rendered {outvideo['nb_frames']} frames; ShotPlan needs {expected_frames}")
-            if outvideo.get("pix_fmt") != "yuv420p" or outvideo.get("sample_aspect_ratio") != "1:1":
-                raise RuntimeError("Rendered video did not preserve the ShotPlan pixel format and aspect ratio")
-            shot_report = {**compiled_shots.report, "video_filtergraph": graph, "output_media": {
-                "duration_ms": rendered["duration_ms"], "target_frame_count": expected_frames,
-                "video": {k: outvideo.get(k) for k in ("codec_name", "width", "height", "pix_fmt",
-                                                        "sample_aspect_ratio", "avg_frame_rate",
-                                                        "time_base", "nb_frames", "duration")},
-                "audio": [{k: s.get(k) for k in ("codec_name", "sample_rate", "channels", "start_time", "duration")}
-                          for s in rendered["streams"] if s.get("codec_type") == "audio"],
-            }}
-        if abs(rendered["duration_ms"] - expected) > duration_tolerance:
-            raise RuntimeError("Rendered clip has unexpected duration; verify source timestamps")
-        if outvideo.get("duration") not in (None, "N/A"):
-            if abs(float(outvideo["duration"]) * 1000 - expected) > duration_tolerance:
-                raise RuntimeError("Rendered video ended early or ran past the clip")
-        exec_checked(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror",
-                      "-i", str(staged), "-f", "null", "-"], timeout=timeout)
+            shot_report, inspection = verify_attempt()
         if any(digest_file(Path(path)) != digest for path, digest in {(cue.path, cue.sha256) for cue in active_cues}):
             raise ValueError("A sound cue asset changed during rendering")
         if compiled_shots is not None and file_version(source) != source_version:
             raise ValueError("Source changed during ShotPlan rendering")
         staged.replace(output)
-    return shot_report if shot_report is not None else {"encoder": used_encoder} if prefer_nvenc else None
+    report = ({**shot_report, "encoder": used_encoder} if shot_report is not None
+              else {"encoder": used_encoder} if prefer_nvenc else None)
+    if fallback_reason is not None:
+        report["encoder_fallback_reason"] = fallback_reason
+    if inspection is not None:
+        return {**(report or {}), "inspection": inspection}
+    return report

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, OrderedDict
 from importlib.metadata import version
 from math import log1p
 from pathlib import Path
@@ -14,6 +14,7 @@ from .research_interfaces import validate_evidence
 MINILM_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 MINILM_WEIGHTS = "b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21"
 MINILM_TOKENIZER = "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037"
+_QUERY_EMBEDDING_LIMIT = 128
 STOP = frozenset("a an the it he she we you they i to of in for on or at is was are be and that this with my your me it so had has have but then just as do did what there".split())
 
 
@@ -100,6 +101,30 @@ class Memory:
         self.dense_failure = None
         self.history = []
         self._queries = {}
+        self._query_embeddings = OrderedDict()
+        self._query_encoder = None
+        self._query_vectors = None
+
+    def _sync_query_caches(self):
+        # Retrieval results depend on the active encoder and source vectors.
+        # Replacing either must not return stale results from an earlier model.
+        if self.encoder is not self._query_encoder or self.vectors is not self._query_vectors:
+            self._queries.clear()
+            self._query_embeddings.clear()
+            self._query_encoder, self._query_vectors = self.encoder, self.vectors
+
+    def _embed_query(self, query):
+        # A single text is encoded independently of source-clock scope,
+        # exclusions or speaker. Use the exact text, not a normalized key.
+        if query in self._query_embeddings:
+            vector = self._query_embeddings.pop(query)
+        else:
+            vector = self.encoder.encode([query])[0].copy()
+            vector.setflags(write=False)
+        self._query_embeddings[query] = vector
+        if len(self._query_embeddings) > _QUERY_EMBEDDING_LIMIT:
+            self._query_embeddings.popitem(last=False)
+        return vector
 
     def enable_dense(self, root: Path, cache: Path, *, batch: int, max_mb: int) -> dict:
         if not self.utterances:
@@ -127,6 +152,8 @@ class Memory:
                     np.save(pending, vectors, allow_pickle=False)
                     pending.replace(target)
         self.encoder, self.vectors = encoder, vectors
+        self.dense_failure = None
+        self._sync_query_caches()
         return {"state": "available", "cache_hit": hit, "model": encoder.fingerprint, "count": len(vectors)}
 
     def hydrate(self, identifiers) -> list[dict]:
@@ -141,6 +168,7 @@ class Memory:
                scope: str = "all", anchor: int = 0, hybrid: bool = True) -> list[dict]:
         if scope not in {"all", "past", "future"}:
             raise ValueError("Invalid evidence search scope")
+        self._sync_query_caches()
         excluded = frozenset(exclude)
         key = (query.strip().casefold(), limit, excluded, speaker, scope, anchor if scope != "all" else 0, hybrid)
         if key in self._queries:
@@ -164,10 +192,11 @@ class Memory:
         similarity = None
         if hybrid and self.encoder is not None and query.strip():
             try:
-                similarity = self.vectors @ self.encoder.encode([query])[0]
+                similarity = self.vectors @ self._embed_query(query)
             except RuntimeError as exc:
                 self.dense_failure = str(exc)
                 self.encoder = None
+                self._sync_query_caches()
             for index in (-similarity).argsort(kind="stable") if similarity is not None else ():
                 if similarity[index] < .28 or len(dense) >= limit * 3:
                     break

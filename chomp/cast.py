@@ -1,4 +1,5 @@
 """Match printed lower thirds to the supplied campaign directory, never by face."""
+from collections import Counter
 import os
 from pathlib import Path
 import re
@@ -99,8 +100,8 @@ def identify_card(directory, source, start, end):
         return None
 
 
-def _sentences(segment):
-    """Yield sentence-aligned quotes with the confidence of just their own words."""
+def _sentence_options(segment):
+    """Yield sentence-aligned quotes and their rejection reasons, if any."""
     # ASR segments can cover several sentences or stop mid-sentence. The word
     # validation contract guarantees identical text after whitespace removal.
     word_spans = []
@@ -114,35 +115,74 @@ def _sentences(segment):
         left = offset
         offset += len(text.replace(" ", ""))
         if not text.endswith((".", "!", "?")) or text.endswith("..."):
-            continue
-        if any(conf is not None and conf < .45 for a,b,conf in word_spans if a < offset and b > left):
-            continue
-        yield text
+            yield text, "incomplete_sentence"
+        elif any(conf is not None and conf < .45 for a,b,conf in word_spans if a < offset and b > left):
+            yield text, "low_confidence"
+        else:
+            yield text, None
 
 
-def campaign_title(segments, start, end, card, suggestion):
-    """Rank complete verbatim sentences. A printed name is a topic, not speaker attribution."""
+def _sentences(segment):
+    for text, reason in _sentence_options(segment):
+        if reason is None:
+            yield text
+
+
+def campaign_title_resolution(segments, start, end, card, suggestion):
+    """Rank the existing conservative quote menu and trace its abstentions.
+
+    A model's cited phrase is a suggestion only, not authority to bypass
+    sentence completeness, confidence, profanity or creator-evidence guards.
+    """
+
     from .editorial import validate_title
     prefix = card["name"]+" — " if card else ""
     choices = []
+    rejections = Counter()
+    contained = 0
     preferred = (suggestion or "").casefold().rstrip(".!?")
     for s in segments:
         if not start <= s.start_ms < s.end_ms <= end:
             continue
-        for phrase in _sentences(s):
+        contained += 1
+        for phrase, rejection in _sentence_options(s):
+            if rejection:
+                rejections[rejection] += 1
+                continue
             if re.search(r"\b(?:(?:mother)?fuck\w*|shit\w*|bitch\w*|ass)\b", phrase, re.I):
+                rejections["profanity"] += 1
                 continue
             words = re.findall(r"[\w’']+", phrase.casefold())
             if len(set(words)) < 3 or not phrase[0].isupper():
+                rejections["insufficient_distinct_words_or_sentence_start"] += 1
                 continue
             if re.fullmatch(r"(?:(?:hey|so|like|and) )?you know what i(?:['’]m saying| mean)",
                             " ".join(words)):
+                rejections["filler"] += 1
                 continue
             try:
                 value = validate_title(prefix+phrase)
             except ValueError:
+                rejections["invalid_title_length"] += 1
                 continue
             score = (phrase.endswith("?")*2 + (phrase.casefold().rstrip(".!?")==preferred)*2
                      + min(6,len(set(words))))
             choices.append((score,-s.start_ms,value))
-    return max(choices)[-1] if choices else None
+    title = max(choices)[-1] if choices else None
+    selected_quote = title[len(prefix):] if title else None
+    return {
+        "title": title,
+        "reason": ("grounded_complete_quote" if title else
+                   "no_safe_complete_quote" if contained else "no_contained_speech"),
+        "contained_segments": contained,
+        "safe_candidates": len(choices),
+        "rejections": dict(sorted(rejections.items())),
+        "suggestion_status": ("absent" if not preferred else "selected"
+                              if selected_quote and selected_quote.casefold().rstrip(".!?")==preferred
+                              else "not_selected" if choices else "no_safe_match"),
+    }
+
+
+def campaign_title(segments, start, end, card, suggestion):
+    """Backward-compatible title-only selection."""
+    return campaign_title_resolution(segments,start,end,card,suggestion)["title"]

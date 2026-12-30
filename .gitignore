@@ -22,3 +22,16 @@ models/
 baseline-tests.log
 media/
 *.log
+
+# Local credentials and model artifacts (never commit runtime payloads)
+*.pem
+*.key
+*.p12
+*.pfx
+*.gguf
+*.safetensors
+*.ckpt
+*.onnx
+*.tflite
+*.pt
+*.pth

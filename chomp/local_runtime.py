@@ -1,12 +1,15 @@
 """One verified local vision server per active Studio job."""
 from contextlib import contextmanager, ExitStack
 from hashlib import file_digest
+import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
 import subprocess
 import time
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 PAIRS = {
@@ -40,14 +43,41 @@ def installed():
             "models":{size:all((root/name).is_file() for name in pair) for size,pair in PAIRS.items()}}
 
 
-def command(model, vision, port, server=None):
+def cpu_server_path():
+    return Path(os.getenv("CHOMP_LLAMA_CPU_SERVER") or
+                ROOT.parent.parent/"r02-1-checkpoint"/"llama"/"llama-server.exe")
+
+
+def gpu_layers(size, server):
+    runtime = ROOT/"outputs"/"gpu-runtime"/"llama"/"b13099"
+    if Path(server).resolve() != (runtime/"bin"/"llama-server.exe").resolve():
+        raise ValueError("GPU runtime is not the verified project-local executable.")
+    try:
+        marker = json.loads((runtime/"gpu-ready.json").read_text(encoding="utf-8"))
+        model = marker["models"][size]
+        expected = {"4b": "all", "9b": "16"}[size]
+        if (marker["release"] != "b13099" or marker["context"] != 12288 or
+                model["status"] != "verified" or str(model["layers"]) != expected):
+            raise ValueError("GPU model routing has not passed its local smoke test.")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ValueError("GPU model routing has not passed its local smoke test.") from exc
+    return expected
+
+
+def command(model, vision, port, server=None, *, layers=None):
     server = server or server_path()
     if not Path(server).is_file():
         raise ValueError("Set CHOMP_LLAMA_SERVER to a recent llama-server executable.")
-    return [str(server), "--host", "127.0.0.1", "--port", str(port), "--model", str(model),
+    args = [str(server), "--host", "127.0.0.1", "--port", str(port), "--model", str(model),
             "--mmproj", str(vision), "--ctx-size", "12288", "--parallel", "1", "--threads", "5",
             "--reasoning", "off", "--no-webui", "--no-warmup", "--image-max-tokens", "900",
             "--no-mmproj-offload"]
+    if layers is not None:
+        if str(layers) not in {"0", "16", "all"}:
+            raise ValueError("Unverified GPU layer budget")
+        args.extend(("--n-gpu-layers", str(layers), "--device", "none" if str(layers)=="0" else "CUDA0",
+                     "--fit", "off", "--log-verbosity", "4"))
+    return args
 
 
 class AdaptiveDirector:
@@ -60,10 +90,16 @@ class AdaptiveDirector:
         self.current = None
         self.size = "4b"
         self.history = []
+        # Actual adaptive placement can change after this fingerprint is consumed
+        # (CPU fallback or promotion). Do not reuse another GPU job's decisions.
+        self._gpu_scope = uuid4().hex if os.getenv("CHOMP_LLAMA_GPU_RUNTIME") == "1" else None
 
     @property
     def fingerprint(self):
-        return {"provider":"adaptive-llama.cpp", "version":2, "models":PAIRS}
+        base = {"provider":"adaptive-llama.cpp", "version":2, "models":PAIRS}
+        if self._gpu_scope:
+            base.update(runtime_policy="b13099-cuda-12.4-4b-all-9b-16-cpu-fallback", gpu_job_scope=self._gpu_scope)
+        return base
 
     def promote(self, reason):
         if self.size == "9b":
@@ -78,7 +114,10 @@ class AdaptiveDirector:
     def _load(self):
         from .story_provider import LocalDirector
         config = self.stack.enter_context(editor({**self.cfg,"local_model":self.size},self.folder,self.tick))
-        self.current = LocalDirector(config["_port"])
+        backend = config.get("_runtime_backend")
+        self.current = LocalDirector(config["_port"], **(
+            {"runtime_backend":backend,"runtime_executable":config.get("_runtime_executable")}
+            if backend in {"cpu","cuda"} else {}))
 
     def complete_structured_frames(self, prompt, contract, images, *, timeout):
         from .director.provider import Response
@@ -105,7 +144,6 @@ def editor(cfg, folder, tick):
     if not size:
         yield cfg
         return
-    from .story_provider import LocalDirector
     if size == "auto" and cfg.get("local_director"):
         with ExitStack() as stack:
             adaptive = AdaptiveDirector(cfg,folder,tick,stack)
@@ -118,13 +156,36 @@ def editor(cfg, folder, tick):
     model, vision = [root / name for name in PAIRS[size]]
     for path in (model, vision):
         verify(path, PAIRS[size][path.name])
+    with ExitStack() as stack:
+        if os.getenv("CHOMP_LLAMA_GPU_RUNTIME") == "1":
+            try:
+                executable = server_path()
+                layers = gpu_layers(size, executable)
+                managed = stack.enter_context(_serve(cfg, folder, tick, model, vision, executable, layers, "cuda"))
+            except InterruptedError:
+                raise
+            except (OSError, RuntimeError, ValueError):
+                tick("local_editor_cpu_fallback", model=size, reason="GPU unavailable or failed verified startup")
+                managed = stack.enter_context(_serve(cfg, folder, tick, model, vision, cpu_server_path(), "0", "cpu"))
+        else:
+            managed = stack.enter_context(_serve(cfg, folder, tick, model, vision, server_path(), None, "default"))
+        # Only startup failures trigger fallback, never errors from the caller's active edit.
+        yield managed
+
+
+@contextmanager
+def _serve(cfg, folder, tick, model, vision, executable, layers, backend):
+    from .story_provider import LocalDirector
+    size = cfg["local_model"]
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    tick("loading_model", model=size)
+    tick("loading_model", model=size, **({"backend": backend, "gpu_layers": layers} if layers is not None else {}))
     client = LocalDirector(port)
-    with (folder/f"local-editor-{size}.log").open("wb") as log:
-        server = subprocess.Popen(command(model, vision, port), stdin=subprocess.DEVNULL, stdout=log,
+    log_path = folder / (f"local-editor-{size}.log" if backend == "default" else f"local-editor-{size}-{backend}.log")
+    with log_path.open("wb") as log:
+        server = subprocess.Popen(command(model, vision, port, server=executable, layers=layers),
+                                  stdin=subprocess.DEVNULL, stdout=log,
                                   stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
             deadline = time.monotonic()+120
@@ -138,8 +199,20 @@ def editor(cfg, folder, tick):
                     pass
                 time.sleep(.35)
             else:
-                raise ValueError(f"Qwen {size} could not start. Check local-editor-{size}.log in the job folder.")
-            yield {**cfg, "_port": port}
+                raise ValueError(f"Qwen {size} could not start. Check {log_path.name} in the job folder.")
+            if backend == "cuda":
+                details = log_path.read_text(encoding="utf-8", errors="replace")
+                offload = re.search(r"offloaded (\d+)/(\d+) layers to GPU", details)
+                if not offload or "CUDA0" not in details:
+                    raise ValueError("The GPU server did not confirm CUDA layer placement")
+                actual, total = map(int, offload.groups())
+                if (actual <= 0 or (layers == "all" and actual != total) or
+                        (layers != "all" and actual != int(layers))):
+                    raise ValueError("Actual CUDA layer placement differs from the verified budget")
+                tick("local_editor_backend", model=size, backend="cuda", gpu_layers=actual, total_layers=total)
+            elif backend == "cpu":
+                tick("local_editor_backend", model=size, backend="cpu", gpu_layers=0)
+            yield {**cfg, "_port": port, "_runtime_backend": backend, "_runtime_executable": str(executable)}
         finally:
             if server.poll() is None:
                 server.terminate()
