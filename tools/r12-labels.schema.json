@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "R12 full-window adjudicated source labels",
+  "type": "object",
+  "required": [
+    "version",
+    "key",
+    "source_id",
+    "duration_ms",
+    "original_sha256",
+    "predeclared_window_ms",
+    "origin",
+    "reviewers",
+    "adjudicated",
+    "complete",
+    "blind_to_candidates",
+    "events"
+  ],
+  "properties": {
+    "version": {
+      "const": "r12-labels/1"
+    },
+    "key": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "source_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "original_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "predeclared_window_ms": {
+      "$ref": "#/$defs/pair"
+    },
+    "origin": {
+      "enum": [
+        "human",
+        "synthetic"
+      ]
+    },
+    "reviewers": {
+      "type": "array",
+      "minItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "adjudicated": {
+      "const": true
+    },
+    "complete": {
+      "const": true
+    },
+    "blind_to_candidates": {
+      "const": true
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/event"
+      }
+    }
+  },
+  "$defs": {
+    "pair": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "id",
+        "label"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "enum": [
+            "positive",
+            "hard_negative",
+            "unknown"
+          ]
+        },
+        "event_description": {
+          "type": "string"
+        },
+        "review_rationale": {
+          "type": "string"
+        },
+        "core_ms": {
+          "$ref": "#/$defs/pair"
+        },
+        "essential_ms": {
+          "$ref": "#/$defs/pair"
+        },
+        "start_range_ms": {
+          "$ref": "#/$defs/pair"
+        },
+        "end_range_ms": {
+          "$ref": "#/$defs/pair"
+        },
+        "window_ms": {
+          "$ref": "#/$defs/pair"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "label": {
+                "const": "positive"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "core_ms",
+              "essential_ms",
+              "start_range_ms",
+              "end_range_ms"
+            ]
+          },
+          "else": {
+            "required": [
+              "window_ms"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
