@@ -1,0 +1,82 @@
+{
+  "evidence_clock_flag": "CHOMP_EVIDENCE_CLOCK=1",
+  "schema": "chomp-r55-correctness-freeze/1",
+  "actual_model_or_media_run_after_fix": false,
+  "note": "R54 actual evidence belongs earlier revision; current freeze regression controls only. No selection policy promotion.",
+  "tested": 137,
+  "files": [
+    {
+      "sha256": "99d75b95f070360d3444dc83417a58726fbe3b760449c6ea360e6d43cea985e4",
+      "path": "chomp/evidence_clock.py"
+    },
+    {
+      "sha256": "d49ae42371057706382a70e28419b1aabdbb6c02010ee651c5e71e27ecbce76a",
+      "path": "chomp/evidence_index.py"
+    },
+    {
+      "sha256": "94b0b88daeb59ba62486c958ea82bf604bb5bacab4da7004d51061c9c7579208",
+      "path": "chomp/evidence_audio.py"
+    },
+    {
+      "sha256": "f38fb6d0b2b450860588ae080e178fc5e0a1368ade59be5b83e043322d2a41e4",
+      "path": "chomp/evidence_visual.py"
+    },
+    {
+      "sha256": "526405feca65e2142c9a0fe9ebaa3dd59e78a17be6c100ef97a409c2b254ad25",
+      "path": "chomp/evidence_constructor.py"
+    },
+    {
+      "sha256": "b199e60478bcb6281cd6fc7286e22b5ac1d310fa5f5ddc33a2fb09faa0d48402",
+      "path": "chomp/batch.py"
+    },
+    {
+      "sha256": "e145a247568c3e380cf61faaf5a18f07b8bbd3183626c976d5db29ac000003c5",
+      "path": "chomp/batch_vision.py"
+    },
+    {
+      "sha256": "befe6aec4448729a4868bf352447858228d9e3b070bbc78c0935060bb3f6543d",
+      "path": "chomp/story_provider.py"
+    },
+    {
+      "sha256": "defe6848ef212796f26afe05c5c70a38052c8aa39ff8fb9e5ff2825c16ef9172",
+      "path": "chomp/story.py"
+    },
+    {
+      "sha256": "36d86cf75d0dfb72400323db7bd252a65a80dca5bcabe22d8b25dd6cd29d7264",
+      "path": "chomp/batch_director.py"
+    },
+    {
+      "sha256": "fd1e39d34ba8e5c8dceb498139b96cb78cca7ec3df9c39e31ec5666340b59285",
+      "path": "chomp/director/provider.py"
+    },
+    {
+      "sha256": "2c2a938f0968071a085cd1a04fa1ac2d5123808fa93ee7043043b16354245f8d",
+      "path": "chomp/pipeline.py"
+    },
+    {
+      "sha256": "2a1c70d7464b5779d799a2a947a1107813dba7c10b01228f047489816cb48aba",
+      "path": "tests/test_evidence_clock.py"
+    },
+    {
+      "sha256": "aa8cda1aaef16a4a1257e6df874516e0f3282d44528cf4d3f2496c1493c1a009",
+      "path": "tests/test_evidence_index.py"
+    },
+    {
+      "sha256": "6ae40f4e24d7332cf75091f5488a5ce67db41e4ba844cd94488336b84ed14cc4",
+      "path": "tests/test_evidence_shadow.py"
+    },
+    {
+      "sha256": "d5557c1c984e78027d90ca728780469f9272e2eebe21f933c02235a54ecd299a",
+      "path": "tests/test_evidence_audio.py"
+    },
+    {
+      "sha256": "89b994eda41dde30efc7984d00f4ac3eb39bc7d687e43782741f9934ef90cee4",
+      "path": "tests/test_evidence_visual.py"
+    },
+    {
+      "sha256": "84ebddd96cf37033e27328eb2299bbf8961fed068aa5a833cadfb6ac7d8951c3",
+      "path": "tests/test_evidence_constructor.py"
+    }
+  ],
+  "pipeline_provenance": "chomp-clock/5"
+}

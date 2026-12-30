@@ -1,0 +1,9 @@
+# R57 actual regression of revised evidence-clock shadow
+
+Frozen 18 source/test file SHA256 values from `docs/r55-evidence-clock-shadow-correctness-freeze.json` verified immediately before the real job. Same authorized R12 derivative [0,60000)ms, pinned transcript, fixed Qwen4B CUDA b13099, one automatic clip / two actual call budget, same Studio normal job path and rendering controls as R51/R54. No new source media copy or manual candidate injection. This is a regression only, not an intelligence or controlled speed claim.
+
+R57 completed in 34.737s, actual GPU gate true, 2 actual calls; one technically qualified automatic output [33420,59920)ms identical R54. Both exact serialized model request SHA256 values equal R54, 29 ordered encoded PNG hashes match receipt, all 29 exact native coordinate points inside scoped packet, aggregate 1740 media tokens in scout and zero in review. Per-image model processing remains unknown.
+
+Index: 120 visual points and 19 speech intervals. Origin present, no observed PTS duplicate/regression, zero stock-versus-rational rounding disagreements and no excluded rounded end point on this source; missing coverage remains unknown. Five-second native audio audit 216 intersecting spans, decoded coverage, ASR clock unverified. Constructor /2: 32 geometry alternatives, 26 distinct intervals, eight marked inside estimated speech seam, index digest validated. Shadow status available/errors empty, no influence on stock selection. Original, derivative and transcript unchanged. Prior R54 results apply to preceding source version; this run verifies current opt-in guard/clock correction on one fixture, not sensitive or universal timestamp handling.
+
+Receipt `outputs/r57-correctness-studio-smoke/summary.json` SHA256 c9e31a5ca1ff72ddf2a32d746ecfac6a4bb15d354d13cc8e63ac3753b4ec24b1. No further GPU work. Keep stock default and await fresh source-first evaluation; R56 geometry did not pass quality gate.
