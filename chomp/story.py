@@ -74,20 +74,48 @@ def describes_event(text):
     return bool(re.sub(r"\b[ETF]\d+\b", "", text, flags=re.I).strip(" .,/-\n"))
 
 
-def nominate(answer, evidence, central, errors):
+def call_trace(provider, frames, speech, images):
+    size = getattr(provider, "size", None)
+    return {"model_size": size if size in ("4b", "9b") else None,
+            "frame_ids": len(frames), "speech_ids": len(speech), "image_count": len(images)}
+
+
+def nominate(answer, evidence, central, errors, trace=None):
     events = {}
     seen = set()
-    for row in rows(answer, SPOTS):
-        if not valid(row, SPOTS) or row["turn"] not in evidence or not describes_event(row["change"]):
+    if trace is not None:
+        trace.update(response_shape="invalid", raw_count=None, rows=[])
+        if isinstance(answer, dict) and isinstance(answer.get("events"), list):
+            trace["raw_count"] = len(answer["events"])
+    proposed = rows(answer, SPOTS)
+    if trace is not None:
+        trace["response_shape"] = "valid_list"
+    for index, row in enumerate(proposed):
+        receipt = {"index": index, "status": "invalid_nomination"}
+        if trace is not None:
+            trace["rows"].append(receipt)
+        if not valid(row, SPOTS):
+            errors.append("invalid_nomination")
+            continue
+        if trace is not None:
+            receipt["interest"] = row["interest"]
+            receipt["turn_id"] = row["turn"] if row["turn"] in evidence else None
+        if row["turn"] not in evidence or not describes_event(row["change"]):
+            receipt["status"] = "unknown_evidence" if row["turn"] not in evidence else "empty_description"
             errors.append("invalid_nomination")
             continue
         stamp = evidence[row["turn"]][0]
         if not central[0] <= stamp < central[1]:
+            receipt["status"] = "outside_scene"
             errors.append("outside_scene")
             continue
         if stamp not in seen and row["interest"] >= 3:
             seen.add(stamp)
-            events[f"E{len(events)}"] = {"at": stamp, "turn_id":row["turn"], "change": row["change"], "interest": row["interest"]}
+            key = f"E{len(events)}"
+            events[key] = {"at": stamp, "turn_id":row["turn"], "change": row["change"], "interest": row["interest"]}
+            receipt.update(status="nominated", event=key)
+        else:
+            receipt["status"] = "duplicate_timestamp" if stamp in seen else "below_interest"
     return events
 
 
@@ -328,8 +356,14 @@ For each choice give its W ID, the T ID of the payoff, a factual story summary a
         report["errors"].append("time_budget")
         return
     report["calls"] += 1
+    packet["review_trace"] = {**call_trace(provider, frames, data["speech"], images),
+        "schema": next(iter(schema["required"])), "spoken": spoken,
+        "advertised_events": blinded, "windows": menu,
+        "dialogue_alternatives": data.get("dialogue_alternatives")}
     answer = provider.complete_structured_frames(prompt, schema, images, timeout=deadline-monotonic())
     packet.update(review_status=answer.status, review_usage=answer.usage)
+    if getattr(answer, "delivery", None) is not None:
+        packet["review_delivery"] = answer.delivery
     if answer.status != "response_received":
         report["errors"].append(answer.status)
         return
@@ -357,9 +391,17 @@ For each choice give its W ID, the T ID of the payoff, a factual story summary a
                 alternate = next((key for key,span in menu.items()
                                   if span == [event,first,turn,payoff]),None)
                 if alternate and evidence[payoff][0]-evidence[last][1] <= 1200:
-                    following = next((key for key,v in data["speech"].items()
-                                      if v[0] >= evidence[last][1]),None)
-                    if following == payoff:
+                    boundary, reaction = evidence[last][1], evidence[payoff][0]
+                    # Check interval occupancy, not just the next line's start.
+                    # An unselected speaker may start inside the original cut
+                    # and continue into the gap. A tied reaction onset is also
+                    # ambiguous; selected overlapping beats are already cited.
+                    intervening = any(
+                        key not in {first,turn,last,payoff} and
+                        ((boundary < reaction and v[0] < reaction and v[1] > boundary)
+                         or v[0] == reaction)
+                        for key,v in data["speech"].items())
+                    if not intervening:
                         packet["edge_extension"] = {"from":requested,"to":alternate,"cited":payoff}
                         last = payoff
             resolved.append(dict(choice,event=event,decision="complete",setup=first,turn=turn,end=last))

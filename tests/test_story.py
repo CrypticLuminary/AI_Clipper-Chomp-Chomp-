@@ -285,15 +285,38 @@ def test_dialogue_window_contract(verdict):
         assert packet["choices"][0]["window"] in packet["windows"]
 
 
-@pytest.mark.parametrize("condition",["adjacent","unoffered","changed_turn","gap","intervening"])
+@pytest.mark.parametrize("condition",["adjacent","unoffered","changed_turn","gap","intervening",
+                                           "overlapping_intervening","overlapping_intervening_reordered",
+                                           "overlap_within_original","selected_turn_overlap",
+                                           "selected_turn_overlap_reordered","zero_gap",
+                                           "simultaneous_other","simultaneous_other_reordered"])
 def test_only_reconcile_a_cited_adjacent_payoff(monkeypatch,condition):
     from time import monotonic
     from chomp.story import review
     speech = {f"T{i}":[w.start_ms,w.end_ms,w.text,None] for i,w in enumerate(WORDS)}
     if condition=="gap":
         speech["T3"][0]+=1500
-    if condition=="intervening":
-        speech = dict(list(speech.items())[:3]+[("extra",[93100,93800,"New topic.",None])]+list(speech.items())[3:])
+    if condition=="zero_gap":
+        speech["T3"][0]=speech["T2"][1]
+    if condition.startswith("selected_turn_overlap"):
+        speech["T1"][1]=93100
+    if condition.removesuffix("_reordered") in (
+            "intervening","overlapping_intervening","overlap_within_original","simultaneous_other"):
+        start,end = {
+            "intervening":(93100,93800),
+            "overlapping_intervening":(92900,93800),
+            "overlap_within_original":(92900,93000),
+            "simultaneous_other":(94100,95000),
+        }[condition.removesuffix("_reordered")]
+        speech = dict(list(speech.items())[:3]+[("extra",[start,end,"New topic.","other"])]
+                      +list(speech.items())[3:])
+    segments = [TranscriptSegment(*v) for v in sorted(speech.values(),key=lambda v:v[0])]
+    if condition.endswith("_reordered"):
+        if "extra" in speech:
+            extra=speech.pop("extra")
+            speech=dict(list(speech.items())[:4]+[("extra",extra)]+list(speech.items())[4:])
+        else:
+            speech=dict(reversed(list(speech.items())))
     menu={"W0":["E0","T0","T1","T2"]}
     if condition!="unoffered":
         menu["W1"]=["E0","T0","T2" if condition=="changed_turn" else "T1","T3"]
@@ -302,9 +325,14 @@ def test_only_reconcile_a_cited_adjacent_payoff(monkeypatch,condition):
     req=ClipControl(mode="STORY",dialogue_only=True,clips=1)
     packet={"range":[76000,106000],"events":{"E0":{"at":85500,"turn_id":"T1","interest":5}}}
     cuts=[]
-    review(provider,None,{"central":[76000,106000],"speech":speech},{"frames":[]},WORDS,req,packet,
-           {"calls":0,"accepted":0,"errors":[]},monotonic()+20,lambda *a,**kw:None,lambda c:cuts.append(c) or True)
-    assert bool(cuts)==(condition=="adjacent")
+    report={"calls":0,"accepted":0,"errors":[]}
+    review(provider,None,{"central":[76000,106000],"speech":speech},{"frames":[]},segments,req,packet,
+           report,monotonic()+20,lambda *a,**kw:None,lambda c:cuts.append(c) or True)
+    assert bool(cuts)==(condition in ("adjacent","overlap_within_original","selected_turn_overlap",
+                                     "selected_turn_overlap_reordered","zero_gap"))
+    if not cuts:
+        assert "edge_extension" not in packet
+        assert "invalid_cut" in report["errors"]
     if cuts:
         assert cuts[0].end==96800 and packet["edge_extension"]["to"]=="W1"
         assert packet["choices"][0]["window"]=="W0"

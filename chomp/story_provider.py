@@ -10,6 +10,7 @@ from urllib.request import build_opener, ProxyHandler, Request
 
 from .artifacts import artifact_key, digest_file, staged_file, write_json
 from .director.provider import Response
+from .evidence_clock import enabled, delivery_receipt, response_receipt, degraded_receipt
 from .editorial import _LocalRedirectHandler
 
 
@@ -18,9 +19,13 @@ class LocalDirector:
 
     timeline = True
 
-    def __init__(self, port=18941, *, embeddings=None):
+    def __init__(self, port=18941, *, embeddings=None, runtime_backend=None, runtime_executable=None):
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Invalid llama.cpp port")
+        self.runtime_backend = runtime_backend if runtime_backend in {"cuda", "cpu"} else None
+        self.runtime_executable = Path(runtime_executable) if self.runtime_backend and runtime_executable else None
+        if self.runtime_backend and self.runtime_executable is None:
+            raise ValueError("Managed editor runtime identity is missing")
         self.ranker = None
         self.dialogue_cache = None
         self.cache_hits = 0
@@ -34,7 +39,16 @@ class LocalDirector:
     def cache_dialogue(self, folder, size, runtime):
         """Only the Studio worker that verifies a local model may enable reuse."""
         from .local_runtime import PAIRS
-        self.dialogue_cache = (Path(folder),artifact_key([PAIRS[size],digest_file(runtime)]))
+        identity = [PAIRS[size], digest_file(runtime)]
+        if self.runtime_backend:
+            identity.append(self.runtime_identity)
+        self.dialogue_cache = (Path(folder),artifact_key(identity))
+
+    @cached_property
+    def runtime_identity(self):
+        if not self.runtime_backend:
+            return None
+        return {"backend": self.runtime_backend, "executable_sha256": digest_file(self.runtime_executable)}
 
     def _decision_path(self,payload):
         if not self.dialogue_cache or not getattr(self,"source_id",None):
@@ -57,7 +71,8 @@ class LocalDirector:
             if len(models) != 1 or not isinstance(models[0]["id"], str):
                 raise ValueError("Expected one local model")
             return {"provider": "llama.cpp", "model": models[0]["id"], "version": 8,
-                    "dialogue_model": digest_file(self.checkpoint) if self.ranker else None}
+                    "dialogue_model": digest_file(self.checkpoint) if self.ranker else None,
+                    **({"managed_runtime": self.runtime_identity} if self.runtime_backend else {})}
         except (TypeError, KeyError, ValueError, OSError) as exc:
             raise ValueError("Start a multimodal llama.cpp server on " + self.base + " before using Local.") from exc
 
@@ -161,6 +176,15 @@ class LocalDirector:
         payload = {"model": self.fingerprint["model"], "messages": [{"role": "user", "content": parts}],
                    "temperature": 0, "max_tokens": 1600, "response_format": {"type": "json_schema",
                    "json_schema": {"name": "editor", "strict": True, "schema": contract}}}
+        receipt = None
+        if enabled():
+            try:
+                receipt = delivery_receipt(payload)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                receipt = degraded_receipt("chomp-delivery/1", exc)
+                receipt["server_processed_media"] = None
         try:
             cached = self._decision_path(payload) if not has_images and key in ("events","choices") else None
             if cached:
@@ -169,26 +193,27 @@ class LocalDirector:
                     decision = saved["decision"]
                     if saved["hash"]==artifact_key([cached.stem,decision]) and isinstance(decision,dict):
                         self.cache_hits += 1
-                        return Response("response_received",decision=decision,usage={"cache_hit":True})
+                        return Response("response_received",decision=decision,usage={"cache_hit":True}, delivery=response_receipt(receipt, state="local_cache_hit"))
                 except (OSError,TypeError,ValueError,KeyError):
                     pass
             result = self.request("/v1/chat/completions", timeout, payload)
             choice = result["choices"][0]
             if choice.get("finish_reason") != "stop":
-                return Response("incomplete_response")
+                return Response("incomplete_response", delivery=response_receipt(receipt, result, state="server_response"))
             decision = json.loads(choice["message"]["content"])
             if cached and isinstance(decision,dict) and isinstance(decision.get(key),list) and decision[key]:
                 try:
                     write_json(cached,{"decision":decision,"hash":artifact_key([cached.stem,decision])})
                 except OSError:
                     pass  # Failure to cache must never discard a completed inference.
-            return Response("response_received",decision=decision,usage=result.get("usage"))
+            return Response("response_received",decision=decision,usage=result.get("usage"),
+                            delivery=response_receipt(receipt, result, state="server_response"))
         except TimeoutError:
-            return Response("timeout")
+            return Response("timeout", delivery=response_receipt(receipt, state="timeout_unknown_delivery"))
         except OSError:
-            return Response("provider_error")
+            return Response("provider_error", delivery=response_receipt(receipt, state="provider_error_unknown_delivery"))
         except (TypeError, AttributeError, KeyError, IndexError, ValueError):
-            return Response("invalid_response")
+            return Response("invalid_response", delivery=response_receipt(receipt, state="invalid_response"))
 
 
 class ReviewFolder:

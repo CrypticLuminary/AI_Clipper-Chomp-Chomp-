@@ -3,6 +3,7 @@ from pathlib import Path
 from .artifacts import artifact_key, write_json, digest_file
 import json
 from .visual_evidence import FrameMap, crop_detail, record_packet, spare_slot
+from .evidence_clock import enabled, coordinate, frame_receipt, native_sample, degraded_receipt
 
 
 def scan(path, source_id, scope, cache, tick, weights=None):
@@ -11,17 +12,37 @@ def scan(path, source_id, scope, cache, tick, weights=None):
 
     left, right = scope
     sparse = right - left > 900_000 and not weights
-    version = "batch-vision/4"
+    clock_enabled = enabled()
+    version = "batch-vision/4-clock4" if clock_enabled else "batch-vision/4"
     key = artifact_key([version, source_id, scope, digest_file(weights) if weights else None])
     dest = cache / "batch-vision" / (key + ".json")
+    cache_error = None
     if dest.is_file():
-        return json.loads(dest.read_text(encoding="utf-8"))
+        try:
+            cached = json.loads(dest.read_text(encoding="utf-8"))
+            if clock_enabled and (not isinstance(cached, dict) or not isinstance(cached.get("frames"), list)
+                                  or cached.get("source_clock", {}).get("source_id") != source_id):
+                raise ValueError("Experimental cache receipt invalid")
+            return cached
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if not clock_enabled:
+                raise
+            cache_error = type(exc).__name__
     from .yolox import Detector, displacement
     detector = Detector(weights) if weights else None
     rows, last, previous = [], None, []
+    clock_rows, missing_pts, decoded = [], 0, 0
+    clock_errors, rounding_disagreements = [], 0
+    previous_coordinate, previous_native = None, None
+    duplicate_ids, duplicate_count, regression_count = set(), 0, 0
+    rounded_end_excluded = None
     with av.open(str(path)) as container:
         origin = container.start_time or 0
+        origin_present = container.start_time is not None
         stream = container.streams.video[0]
+        stream_index = stream.index
         stream.thread_type = "AUTO"
         if sparse:
             stream.codec_context.skip_frame = "NONKEY"
@@ -29,24 +50,81 @@ def scan(path, source_id, scope, cache, tick, weights=None):
             container.seek(origin + left * 1000)
         target = left
         for frame in container.decode(stream):
+            decoded += 1
             if frame.pts is None:
+                missing_pts += 1
                 continue
+            # Shadow must preserve the stock floating projection and target decisions.
             at = round(frame.time * 1000 - origin / 1000)
+            clock_valid = False
+            if clock_enabled:
+                try:
+                    exact = coordinate(frame.pts, frame.time_base, origin)
+                    if previous_coordinate is not None:
+                        if exact < previous_coordinate:
+                            regression_count += 1
+                        elif exact == previous_coordinate:
+                            duplicate_count += 1
+                            if len(duplicate_ids) < 1024:
+                                for pts, tb in (previous_native, (frame.pts, frame.time_base)):
+                                    duplicate_ids.add(native_sample(source_id, stream_index, origin, pts, tb, [])["observation_id"])
+                    previous_coordinate, previous_native = exact, (frame.pts, frame.time_base)
+                    rounding_disagreements += at != round(exact)
+                    clock_valid = True
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    if not clock_errors:
+                        clock_errors.append(type(exc).__name__)
             if at >= right:
+                if clock_valid and left <= exact < right:
+                    rounded_end_excluded = {"pts": frame.pts, "time_base": [frame.time_base.numerator, frame.time_base.denominator],
+                                            "canonical_ms": [exact.numerator, exact.denominator], "stock_at_ms": at}
                 break
             if at < target:
                 continue
             if len(rows) % 100 == 0:
                 tick("sampling_video", source_ms=at)
+            requested_target = target
             target = at + 450 if sparse else target + 500
             pixels = frame.reformat(width=64, height=36, format="gray").to_ndarray().astype("int16")
             motion = 0 if last is None else float(np.abs(pixels - last).mean())
             boxes = detector.detect(frame.to_ndarray(format="bgr24")) if detector else []
             rows.append([at, round(motion, 3), round(displacement(previous, boxes), 4), boxes])
+            if clock_valid:
+                try:
+                    sample = native_sample(source_id, stream_index, origin, frame.pts, frame.time_base, [requested_target])
+                    sample.update(source_size=[frame.width, frame.height], stock_at_ms=at,
+                                  exact_in_scope=left <= exact < right,
+                                  motion_proxy=rows[-1][1], detector_displacement_proxy=rows[-1][2])
+                    clock_rows.append(sample)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    if not clock_errors:
+                        clock_errors.append(type(exc).__name__)
             last, previous = pixels, boxes
     result = {"sampling": "keyframes" if sparse else "approx_2fps", "frames": rows,
               "detector": "YOLOX-S" if detector else None}
-    write_json(dest, result)
+    if clock_enabled:
+        result["source_clock"] = {"schema": "chomp-scan-clock/1", "source_id": source_id,
+            "state": "degraded" if clock_errors else "available", "errors": clock_errors,
+            "stream_index": stream_index, "origin_us": origin, "origin_present": origin_present, "observations": clock_rows,
+            "decoded_frames": decoded, "missing_pts_frames": missing_pts, "coverage": "sampled_points_only",
+            "stock_rounding_disagreements": rounding_disagreements,
+            "observed_pts_regressions": regression_count, "observed_duplicate_pts": duplicate_count,
+            "ambiguous_presentation_ids": sorted(duplicate_ids), "ambiguity_id_limit_reached": len(duplicate_ids)>=1024,
+            "scan_limit": "stock_early_end_assumes_monotonicity", "cache_read_error": cache_error,
+            "rounded_end_excluded_native_point": rounded_end_excluded,
+            "identity_scope": "presentation_coordinate_not_pixel_identity"}
+    try:
+        write_json(dest, result)
+    except InterruptedError:
+        raise
+    except Exception as exc:
+        if not clock_enabled:
+            raise
+        result["source_clock"]["cache_write_error"] = type(exc).__name__
     return result
 
 
@@ -72,6 +150,8 @@ def sheet(path: Path, times, end, *, individual=False, trial=None):
         offset = Fraction(origin, 1000)
         video = stream.streams.video[0]
         trace.update(origin_us=origin, stream_index=video.index)
+        if enabled():
+            trace["origin_present"] = stream.start_time is not None
         video.thread_type = "AUTO"
         stream.seek(origin + start * 1000)
         for frame in stream.decode(video=0):
@@ -148,4 +228,12 @@ def sheet(path: Path, times, end, *, individual=False, trial=None):
                 canvases.append(detail[1])
     images = [cv2.imencode(".png", c)[1].tobytes() for c in canvases]
     record_packet(frames, start, end, images, canvases)
+    if enabled():
+        try:
+            from .artifacts import source_identity
+            trace["source_clock"] = frame_receipt(trace, source_identity(path), (start, end))
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            trace["source_clock"] = degraded_receipt("chomp-clock/1", exc)
     return frames, images

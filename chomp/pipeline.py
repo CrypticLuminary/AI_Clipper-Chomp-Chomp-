@@ -12,7 +12,7 @@ from shutil import disk_usage
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from .artifacts import artifact_key, artifact_lock, digest_file, source_identity, write_json
+from .artifacts import artifact_key, artifact_lock, digest_file, source_identity, write_json, bind_source_process, verify_protected_source
 from .asr import LocalTranscriber
 from .boundaries import refine_boundaries
 from .clipcontrol import ClipControl, MAX_CLIPS
@@ -73,6 +73,7 @@ def _audio_curve(cache: Path, source: Path, source_id: str, audio_stream: int, d
         return levels, False
 
 
+@bind_source_process
 def process(
     media: Path, output_root: Path, *, rights_ref: str, transcript_path: Path | None = None,
     chat_path: Path | None = None, chat_offset_ms: int = 0, speaker_turns_path: Path | None = None,
@@ -107,7 +108,6 @@ def process(
         raise ValueError("Choose a local or Codex Director for story editing")
     weights = None
     if batch and requirements.use_yolox:
-        import os
         weights = Path(os.environ.get("CHOMP_YOLOX", "models/yolox_s.onnx"))
         if not weights.is_file():
             raise ValueError("Set CHOMP_YOLOX to a local YOLOX-S ONNX model or disable object evidence")
@@ -180,7 +180,9 @@ def process(
     if requirements:
         config["requirements"] = asdict(requirements)
     if batch:
-        config["batch_version"] = 17 if requirements.mode == "STORY" else 9
+        config["batch_version"] = 18 if requirements.mode == "STORY" else 10
+        if os.getenv("CHOMP_EVIDENCE_CLOCK") == "1":
+            config["evidence_clock"] = "chomp-clock/5"
         if (requirements.mode == "STORY" and not requirements.dialogue_only
                 and getattr(evolution_provider, "timeline", False)):
             config["visual_sampling"] = "adaptive-v1" if os.getenv("CHOMP_TRIAL_VISUAL") == "1" else "stock"
@@ -269,6 +271,11 @@ def process(
                 diagnostics = {"transcript_seconds": round(perf_counter() - asr_started, 3)}
                 if evolution is not None and internal_asr and transcriber:
                     diagnostics["asr_cache_hit"] = transcriber.last_cache_hit
+                    # Batch STORY uses the completed word-timed transcript for
+                    # captions; it never invokes later per-clip ASR refinement.
+                    # Release only idle CUDA weights before the lazy director.
+                    if batch and requirements.mode == "STORY":
+                        diagnostics["asr_engine_release"] = transcriber.release_idle_cuda_engine()
 
                 tick("analyzing", utterances=len(transcript), source_duration_ms=duration_ms)
                 analysis_started = perf_counter()
@@ -560,7 +567,7 @@ def process(
                         manifest["count_result"] = requirements.export_summary(
                             len(assets) - diagnostics_count, (r["decision"] for _, r in records))
                         manifest["count_result"]["framing_diagnostics"] = diagnostics_count
-                    review_page(work / "review.html", assets, "Chomp-Chomp clip review")
+                    review_page(work / "review.html", assets, "Chomp-Chomp clip review", transcript=transcript)
                     if evolution_report is not None:
                         manifest.update(engine="evolution", evolution_evidence=str(job_dir / "evolution_evidence.json"),
                             ranking_notice="EVOLUTION review. Check source meaning and technical quality before approval.",
@@ -607,6 +614,7 @@ def process(
                         manifest["analysis_warnings"] = manifest["warnings"][warning_start:]
                     if source_link is not None:
                         manifest["source_link"] = source_link
+                    verify_protected_source(media)
                     write_json(work / manifest_path.name, manifest)
                     if job_dir.exists():
                         raise FileExistsError(f"An incomplete job already exists at {job_dir}. Choose a new output folder.")

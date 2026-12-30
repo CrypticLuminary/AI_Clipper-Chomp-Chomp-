@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from math import ceil
 from time import monotonic
 from .batch import Cut
 from .batch_vision import sheet
@@ -54,7 +53,42 @@ def parse(row, evidence, central, limits, req):
                tuple((key, *evidence[key]) for key in ids))
 
 
-def dialogue_priority(segments, req, root, left, width, n):
+SCOUT_STRIDE_MS = 1000
+SCOUT_FRAME_LIMIT = 120
+
+
+def _scene_count(left, right, width):
+    """Coalesce a residual tail no longer than one scout sampling stride."""
+    duration = right - left
+    if duration <= 0:
+        raise ValueError("Scene scope must have positive duration")
+    count, remainder = divmod(duration, width)
+    if count and 0 < remainder <= SCOUT_STRIDE_MS:
+        return count  # The final scene extends through right, never drops time.
+    return count + bool(remainder)
+
+
+def _scene_index(at, left, right, width, n):
+    if not left <= at < right:
+        return None
+    return min((at-left)//width, n-1)
+
+
+def _reserve_tail_sample(times, tail, protected, overview):
+    """Fit one tail reservation without displacing any protected burst frame."""
+    stamps = set(times) | {tail}
+    protected = set(protected) | {min(stamps), tail}
+    while len(stamps) > SCOUT_FRAME_LIMIT:
+        ordered = sorted(stamps)
+        # Prefer a redundant overview request, then the smallest merged gap.
+        # The first request, tail, and all actual burst requests stay pinned.
+        removable = [(at not in overview,
+                      (ordered[i+1]-ordered[i-1] if i+1<len(ordered) else at-ordered[i-1]),
+                      at) for i,at in enumerate(ordered) if at not in protected]
+        stamps.remove(min(removable)[2])
+    return stamps
+
+def dialogue_priority(segments, req, root, left, width, n, *, right=None):
     """Route limited review slots using speech. Only the Director may approve an edit."""
     # Keep timing directions out of semantic retrieval. The reviewer still gets
     # the entire brief, including opening timing and editorial guidance.
@@ -66,12 +100,14 @@ def dialogue_priority(segments, req, root, left, width, n):
         return {}, {"method":"regional_midpoints"}
     from .evolution_memory import MiniLM
     windows = {}
+    right = left + n*width if right is None else right
     for s in segments:
         if not req.permits_text(s.text):
             continue
         # Aggregate nearby turns so a reply can disambiguate its question.
-        scene, at = divmod(s.start_ms-left,width)
-        if 0 <= scene < n:
+        scene = _scene_index(s.start_ms,left,right,width,n)
+        if scene is not None:
+            at = s.start_ms - (left + scene*width)
             for slot in (at//8000, at//8000-1):
                 if slot>=0:
                     windows.setdefault((scene,slot),[]).append(s.text)
@@ -97,12 +133,13 @@ def dialogue_priority(segments, req, root, left, width, n):
 def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *, embeddings=None):
     left, right = scope
     width = 45000 if req.dialogue_only and right-left>90000 else 90000
-    n = ceil((right-left)/width)
+    n = _scene_count(left,right,width)
     # Cover the full timeline when affordable. Otherwise take one promising scene per region.
     score = [0.] * n
     for c in cuts:
-        i = (c.anchor-left)//width
-        score[i] = max(score[i], c.value)
+        i = _scene_index(c.anchor,left,right,width,n)
+        if i is not None:
+            score[i] = max(score[i], c.value)
     strict = req.mode == "STORY"
     k = min(n, req.calls // 2 if strict else req.calls)
     scenes = [max(range(i*n//k, (i+1)*n//k), key=score.__getitem__) for i in range(k)]
@@ -110,7 +147,7 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *,
     if strict:
         # Keep the same number of regional slots. Missing evidence falls back to the midpoint.
         if k < n:
-            scores, routing = dialogue_priority(segments,req,embeddings,left,width,n)
+            scores, routing = dialogue_priority(segments,req,embeddings,left,width,n,right=right)
             scenes = []
             for i in range(k):
                 middle = ((2*i+1)*n-1)//(2*k)
@@ -122,6 +159,8 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *,
         planned = set(scenes)
         scenes.extend(i for i in range(n) if i not in planned)
     report = {"routing":routing, "provider": provider.fingerprint, "scenes": n, "calls": 0, "packets": [], "errors": [], "accepted": 0}
+    if strict:
+        report.update(trace_schema="chomp-story-observability/1", mode="STORY", path="batch_director.strict")
     deadline = monotonic() + req.reasoning_seconds
     frames_by_time = sorted(vision["frames"], key=lambda f: -(f[1]+30*f[2]))
     interruptions = []
@@ -140,14 +179,15 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *,
         tick("reviewing_scenes", investigated=len(report["packets"]), scene_number=i+1, scenes_total=n,
              scenes_reviewed=sum("events" in packet for packet in report["packets"]) if strict else None)
         a = left + i*width
-        central = (a, min(a+width, right))
+        central = (a, right if i == n-1 else min(a+width, right))
         lo, hi = max(left, a-req.bounds[1]), min(right, central[1]+req.bounds[1])
         speech = {f"T{j}": [s.start_ms, s.end_ms, s.text[:450], s.speaker_id]
                   for j, s in enumerate(segments) if lo <= s.start_ms and s.end_ms <= hi}
         # Even context coverage plus denser evidence around short-lived visual changes.
-        times = [lo + j*(hi-lo)//18 for j in range(18)]
+        overview_times = [lo + j*(hi-lo)//18 for j in range(18)]
+        times = list(overview_times)
         # Do not rely on a movement peak to include a brief visual payoff.
-        times.extend(range(central[0]+500, central[1], 1000))
+        times.extend(range(central[0]+SCOUT_STRIDE_MS//2, central[1], SCOUT_STRIDE_MS))
         strongest = []
         # Reserve up to two bursts for interrupted tracks. The one-second
         # overview alone can miss an impact between adjacent samples.
@@ -164,7 +204,20 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *,
                 times.extend(max(lo, min(hi-1, t+d)) for d in (-550, 0, 550))
                 if len(strongest) == 4:
                     break
+        tail_start = left + n*width
+        tail_sample = None
+        if vision["frames"] and i == n-1 and tail_start < right:
+            # A sub-stride residual can contain a real low-motion final frame.
+            # Include its strongest existing observation (or boundary request)
+            # even when the four ordinary anchors do not choose it.
+            tail_sample = next((t for t,_,_,_ in frames_by_time if tail_start <= t < right), tail_start)
+            protected = {max(lo,min(hi-1,t+d)) for t in track_times for d in (-250,0,250)}
+            protected.update(max(lo,min(hi-1,t+d)) for t in strongest[len(track_times):] for d in (-550,0,550))
+            central_times = set(range(central[0]+SCOUT_STRIDE_MS//2, central[1], SCOUT_STRIDE_MS))
+            times = _reserve_tail_sample(times, tail_sample, protected, set(overview_times)-central_times)
         packet = {"central": central, "range": [lo, hi]}
+        if tail_sample is not None:
+            packet["merged_tail_sample_ms"] = tail_sample
         report["packets"].append(packet)
         try:
             images = []
@@ -176,6 +229,8 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *,
                     overview = {lo + j*(hi-lo)//sample_count for j in range(sample_count)}
                     bursts = {max(lo,min(hi-1,t+d)) for t in track_times for d in (-1500,-750,-500,500,1500)}
                     bursts.update(max(lo,min(hi-1,t+d)) for t in strongest for d in (-250,0,250))
+                    if tail_sample is not None:
+                        bursts.add(tail_sample)  # Protect it in the optional adaptive trial too.
                     frames, images = sheet(source, overview | bursts, hi, individual=True,
                                            **trial_options(req, strongest, bursts))
                 else:
@@ -197,7 +252,7 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *,
                     "a tracker interruption. Inspect orientation, contact, displacement and recovery. "
                     "A tracker can fail. Require visible evidence. If something actually happens, "
                     "nominate the decisive frame, not the aftermath. Ignore overlay counters.")
-            from .story import SPOT, SPOTS, nominate, review
+            from .story import SPOT, SPOTS, nominate, review, call_trace
             instruction = SPOT if strict else PROMPT
             if req.dialogue_only:
                 instruction += ("Evidence is transcript only. Look for a specific reversal, confession, conflict or "
@@ -216,16 +271,20 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *,
                 before = report["accepted"]
                 error_mark = len(report["errors"])
                 report["calls"] += 1
+                if strict:
+                    packet["scout_trace"] = {**call_trace(provider, frames, speech, images), "schema": "events"}
                 answer = provider.complete_structured_frames(prompt, SPOTS if strict else SCHEMA, images,
                                                              timeout=max(.01,deadline-monotonic()))
                 packet.update(status=answer.status, usage=answer.usage)
+                if getattr(answer, "delivery", None) is not None:
+                    packet["scout_delivery"] = answer.delivery
                 if auto:
                     packet["model"] = provider.size
                 if answer.status != "response_received" or not isinstance(answer.decision, dict):
                     report["errors"].append("invalid_response" if answer.status == "response_received" else answer.status)
                 elif strict:
                     try:
-                        packet["events"] = nominate(answer.decision,evidence,central,report["errors"])
+                        packet["events"] = nominate(answer.decision,evidence,central,report["errors"],packet["scout_trace"])
                         if packet["events"]:
                             review(provider,source,data,vision,segments,req,packet,report,deadline,tick,offer)
                     except (KeyError, ValueError, TypeError) as exc:
@@ -278,10 +337,11 @@ def direct(provider, source, scope, segments, vision, req, cuts, tick, offer, *,
                     retry = packet["dialogue_retry"] = {"range":[lo,hi],"evidence":evidence}
                     prompt = SPOT+"Consider only the spoken exchange. Find a reversal or revealing reply. "+json.dumps(dialogue,ensure_ascii=False)
                     report["calls"] += 1
+                    retry["scout_trace"] = {**call_trace(provider, {}, speech, []), "schema": "events"}
                     alt = provider.complete_structured_frames(prompt,SPOTS,[],timeout=max(.01,deadline-monotonic()))
                     retry.update(status=alt.status,usage=alt.usage)
                     if alt.status=="response_received":
-                        retry["events"] = nominate(alt.decision,evidence,central,report["errors"])
+                        retry["events"] = nominate(alt.decision,evidence,central,report["errors"],retry["scout_trace"])
                         if retry["events"]:
                             review(provider,source,dialogue,{"frames":[]},segments,req,retry,report,deadline,tick,offer)
                     else:

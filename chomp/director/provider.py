@@ -85,6 +85,7 @@ class Response:
     exit_code: int | None = None
     usage: dict | None = None
     cli_version: str | None = None
+    delivery: dict | None = None
 
 
 def _events(output: str) -> tuple[dict | None, bool]:

@@ -288,6 +288,68 @@ def reserves(left, right, low, preferred, req):
                       "Count fallback. No strong event confirmed here.")
 
 
+def _shadow_evidence(source, source_id, scope, vision, segments, transcript, requirements, strict):
+    """Optional diagnostics never decide a stock cut or hide selector failure."""
+    result = {"evidence_shadow_status": {"state": "available", "errors": []}}
+    state = result["evidence_shadow_status"]
+
+    def attempt(stage, fn):
+        try:
+            return fn()
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            # No raw exception text: provider or file details can be sensitive.
+            state["state"] = "degraded"
+            state["errors"].append({"stage": stage, "error_type": type(exc).__name__})
+            return None
+
+    def audio_audit():
+        from .evidence_audio import inspect_audio_clock
+        audit_scope = (scope[0], min(scope[0] + 5000, scope[1]))
+        receipt = inspect_audio_clock(source, source_id, audit_scope, requirements.audio_stream)
+        if not isinstance(receipt, dict):
+            raise TypeError("Invalid audio receipt")
+        artifact_key(receipt)
+        return receipt
+
+    audio_clock = attempt("native_audio_clock", audio_audit)
+    if audio_clock is not None:
+        result["native_audio_clock_audit"] = audio_clock
+        if audio_clock.get("coverage_status") == "partial_or_unknown":
+            state["state"] = "degraded"
+            state["errors"].append({"stage": "native_audio_clock", "error_type": "PartialOrUnknownCoverage"})
+
+    def make_index():
+        from .evidence_index import build_index
+        index = build_index(source_id, scope, vision, segments, requirements.audio_stream,
+                            audio_clock=audio_clock, boundary_speech=transcript)
+        view = index.as_dict()
+        artifact_key(view)
+        return index, view
+
+    index_pair = attempt("observation_index", make_index)
+    if index_pair is not None:
+        shadow_index, result["observation_index"] = index_pair
+        visual_state = result["observation_index"].get("coverage", {}).get("visual", {}).get("state")
+        if visual_state in {"partial_or_unknown", "ambiguous_clock_epoch"}:
+            state["state"] = "degraded"
+            state["errors"].append({"stage": "observation_index", "error_type": "PartialOrAmbiguousVisualClock"})
+        if strict:
+            def menu():
+                from .evidence_constructor import construct_candidates
+                lower, upper = max(6000, requirements.bounds[0]), min(45000, requirements.bounds[1])
+                if lower > upper:
+                    return {"status": "unsupported_shadow_bounds"}
+                view = construct_candidates(shadow_index, min_ms=lower, max_ms=upper).as_dict()
+                artifact_key(view)
+                return view
+            candidates = attempt("shadow_constructor", menu)
+            if candidates is not None:
+                result["shadow_candidate_menu"] = candidates
+    return result
+
+
 def plan(*, source, source_id, duration, cache, transcript, observations, requirements, config,
          provider, tick, weights=None):
     from .batch_vision import scan
@@ -312,6 +374,8 @@ def plan(*, source, source_id, duration, cache, transcript, observations, requir
             raise
         except (ImportError, RuntimeError, ValueError, OSError) as exc:
             states["vision"] = {"state": "failed", "reason": str(exc)}
+    from .evidence_clock import enabled
+    shadow_report = _shadow_evidence(source, source_id, scope, vision, segments, transcript, requirements, strict) if enabled() else {}
     tick("finding_stories")
     cuts = {}
     ordered = sorted(split_pauses(transcript), key=lambda s: s.start_ms)
@@ -381,6 +445,7 @@ def plan(*, source, source_id, duration, cache, transcript, observations, requir
               "pool_size": len(cuts), "source_id": source_id, "scope": scope,
               "options": [[c.start, c.end, round(c.value, 2), c.method] for c in cuts.values()],
               "timing": {"batch_seconds": round(perf_counter()-started, 3)}}
+    report.update(shadow_report)
     if strict:
         # Local frame/utterance labels may change between review packets.
         # A payoff key tracks identical cited instants, not semantic similarity.
