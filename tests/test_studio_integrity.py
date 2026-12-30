@@ -1,8 +1,11 @@
 """Regression tests for campaign quotes and byte-identical Studio delivery."""
 from hashlib import sha256
+from io import BytesIO
+import json
+from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 import pytest
@@ -77,3 +80,52 @@ def test_changed_preview_cannot_be_approved_or_downloaded(studio, tmp_path):
     target = tmp_path / "saved.mp4"
     assert command("job", ["--store", str(tmp_path), "download", job, "1", "--out", str(target)]) == 1
     assert not target.exists()
+
+
+def mark_framing_diagnostic(store, job):
+    manifest = Path(store.status(job)["manifest"])
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["clips"][0]["visual_disposition"] = "NEEDS_FRAMING"
+    write_json(manifest, payload)
+
+
+def feedback_request(base, decision):
+    with urlopen(base.rsplit("/jobs/", 1)[0] + "/session", timeout=5) as response:
+        token = json.load(response)["token"]
+    return Request(base + "/clips/1/feedback", json.dumps({"decision": decision}).encode(),
+                   headers={"X-Chomp-Local": token, "Content-Type": "application/json"})
+
+
+def test_framing_diagnostic_cannot_be_approved_via_studio(studio):
+    store, job, _, base = studio
+    mark_framing_diagnostic(store, job)
+    with pytest.raises(HTTPError) as exc:
+        urlopen(feedback_request(base, "approve"), timeout=5)
+    assert exc.value.code == 400
+    assert "Reframe" in json.load(exc.value)["error"]["message"]
+    assert not (store.folder(job) / "feedback-1.json").exists()
+    for decision in ("uncertain", "reject"):
+        with urlopen(feedback_request(base, decision), timeout=5) as response:
+            assert response.status == 201
+            assert json.load(response)["decision"] == decision
+
+
+def test_legacy_diagnostic_approval_is_not_exported_via_studio(studio):
+    store, job, video, base = studio
+    # Older clips without a disposition remain approvable.
+    with urlopen(feedback_request(base, "approve"), timeout=5) as response:
+        assert response.status == 201
+    with urlopen(base + "/approved-zip", timeout=5) as response:
+        with ZipFile(BytesIO(response.read())) as archive:
+            assert archive.read("chomp-clip-01.mp4") == video.read_bytes()
+
+    # Simulate a diagnostic with an approval recorded by a previous Studio.
+    mark_framing_diagnostic(store, job)
+    with urlopen(base + "/clips", timeout=5) as response:
+        assert json.load(response)["clips"][0]["feedback"] is None
+    with pytest.raises(HTTPError) as exc:
+        urlopen(base + "/approved-zip", timeout=5)
+    assert exc.value.code == 400
+    with urlopen(base + "/zip", timeout=5) as response:
+        with ZipFile(BytesIO(response.read())) as archive:
+            assert archive.read("chomp-clip-01.mp4") == video.read_bytes()

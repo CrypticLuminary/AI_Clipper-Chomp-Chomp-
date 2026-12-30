@@ -17,55 +17,26 @@
   </header>
   <main>
     <div class="hero">
-      <div><h1>Make clips</h1><p>Choose the moments to keep, adjust the framing, and download your clips.</p></div>
-      <a class="aux-link" href="#activity">View job history</a>
+      <div><p class="eyebrow">Make clips / Editorial workspace</p><h1>Turn a stream into stories.</h1><p>Choose an authorized recording, define what makes a good clip, then review the drafts.</p></div>
+      <div class="workflow" aria-label="Workflow"><a href="#source-panel"><span>01</span> Source</a><a href="#requirements-heading"><span>02</span> Configure</a><a href="#results"><span>03</span> Review</a></div>
     </div>
 
     <form id="job-form">
-      <section class="panel campaign-panel" aria-labelledby="campaign-heading">
-        <div class="panel-head"><div><h2 id="campaign-heading">Campaign settings</h2><p>Import a brief or configure the clip manually.</p></div></div>
-        <div class="panel-body">
-          <div class="inline"><input id="campaign-url" type="url" placeholder="Paste a public HTTPS link to apply settings" aria-label="Campaign link"><button id="campaign-import" class="secondary" type="button">Import</button><button id="detach-campaign" type="button" class="secondary">Detach</button></div>
-          <label for="campaign-files">Campaign documents</label>
-          <input id="campaign-files" type="file" accept=".pdf,.txt,.md" multiple>
-          <button id="campaign-read-files" class="secondary" type="button">Read again</button>
-          <p class="hint">Select up to 10 PDF, TXT or Markdown files to apply their settings automatically. Review imported settings and any requirements that need manual handling.</p>
-          <details><summary>Paste a campaign brief</summary>
-            <label for="campaign-brief">Campaign requirements</label><textarea id="campaign-brief" rows="5" maxlength="50000" placeholder="Paste the requirements here"></textarea>
-            <button id="campaign-extract" class="secondary" type="button">Read brief</button>
-          </details>
-          <details><summary>Review or paste a campaign profile</summary>
-            <label for="campaign-profile">Campaign profile JSON</label>
-            <textarea rows="9" id="campaign-profile" placeholder="Import above or paste a v1 profile. Clear to detach."></textarea>
-            <button id="save-profile" type="button">Save profile JSON</button>
-          </details>
-          <label class="check"><input type="checkbox" id="onscreen-title"> Show an opening title based on the dialogue</label>
-          <label for="closing-cta">Closing call to action <small>Last 2.8 seconds</small></label>
-          <input id="closing-cta" type="text" maxlength="72" list="cta-options" placeholder="Optional on-screen text">
-          <datalist id="cta-options"></datalist>
-          <label class="check" id="rotate-row" hidden><input type="checkbox" id="rotate-ctas"> Rotate approved closing lines across clips in this batch</label>
-          <div id="campaign-results" class="source-info" hidden aria-live="polite"></div>
-          <div id="campaign-confirmations" hidden>
-            <label class="check"><input type="checkbox" id="source-confirmed"> I verified this campaign source, its usage rights and the exact allowed time range</label>
-            <label class="check"><input type="checkbox" id="campaign-reviewed"> I reviewed the rules and confirmed permission for AI editing</label>
-          </div>
-          <p class="hint">Imported values are drafts. Review all campaign requirements and account rules before submitting clips.</p>
-        </div>
-      </section>
       <div class="layout">
+        <div class="setup-column">
         <section class="panel" id="source-panel" aria-labelledby="source-heading">
-          <div class="panel-head"><div><h2 id="source-heading">Source</h2><p>Start with an authorized recording or creator feed.</p></div>
+          <div class="panel-head"><div><p class="section-kicker">01 / Input</p><h2 id="source-heading">Source</h2><p>Start with an authorized recording or creator feed.</p></div>
             <fieldset class="toggle"><legend class="sr">Source mode</legend>
               <label><input name="source-mode" type="radio" value="recording" checked><span>Recording</span></label>
               <label><input name="source-mode" type="radio" value="live"><span>Live feed</span></label>
             </fieldset>
           </div>
           <div class="panel-body">
-            <label for="source-url">Twitch or YouTube URL</label>
-            <div class="inline"><input id="source-url" type="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off"><button type="button" id="inspect-button" class="secondary">Inspect</button></div>
+            <label for="source-url">YouTube, Twitch or Google Drive link</label>
+            <div class="inline"><input id="source-url" type="url" placeholder="Paste recording or stream link" autocomplete="off"><button type="button" id="inspect-button" class="secondary">Inspect</button></div>
             <div id="source-info" class="source-info" hidden></div>
             <div id="recording-fields">
-              <p class="hint" id="import-hint">Paste a completed YouTube link to import with yt-dlp, or choose a file below. Only import videos you have permission to download.</p>
+              <p class="hint" id="import-hint">Import a permitted YouTube recording or downloadable public Google Drive file, or choose a local original below. Restricted Drive files must be obtained by you with permission.</p>
               <details><summary>YouTube queue and quality</summary>
                 <label for="more-links">Additional YouTube recordings · one link per line</label>
                 <textarea id="more-links" rows="3" placeholder="Up to 500 links including the first. Each gets its own job and clip count."></textarea>
@@ -111,9 +82,44 @@
             </div>
           </div>
         </section>
-
-        <section class="panel" aria-labelledby="requirements-heading">
-          <div class="panel-head"><div><h2 id="requirements-heading">Clip requirements</h2><p>Selections still need to be distinct and understandable.</p></div>
+      <section class="panel campaign-panel" id="campaign-panel" aria-labelledby="campaign-heading">
+        <div class="panel-head"><div><p class="section-kicker">Optional brief</p><h2 id="campaign-heading">Campaign settings</h2><p>Import instructions, review the applied rules and confirm the selected recording.</p></div></div>
+        <div class="panel-body">
+          <div class="inline"><input id="campaign-url" type="url" placeholder="Paste a public HTTPS link to apply settings" aria-label="Campaign link"><button id="campaign-import" class="secondary" type="button">Import</button><button id="detach-campaign" type="button" class="secondary">Detach</button></div>
+          <label for="campaign-files">Campaign documents</label>
+          <div class="inline file-input-row"><input id="campaign-files" type="file" accept=".pdf,.txt,.md" multiple>
+          <button id="campaign-read-files" class="secondary" type="button">Read again</button></div>
+          <p class="hint">Select up to 10 PDF, TXT or Markdown files to apply their settings automatically. Review imported settings and any requirements that need manual handling.</p>
+          <details><summary>Paste a campaign brief</summary>
+            <label for="campaign-brief">Campaign requirements</label><textarea id="campaign-brief" rows="5" maxlength="50000" placeholder="Paste the requirements here"></textarea>
+            <button id="campaign-extract" class="secondary" type="button">Read brief</button>
+          </details>
+          <details><summary>Review or paste a campaign profile</summary>
+            <label for="campaign-profile">Campaign profile JSON</label>
+            <textarea rows="9" id="campaign-profile" placeholder="Import above or paste a v1 profile. Clear to detach."></textarea>
+            <button id="save-profile" type="button">Save profile JSON</button>
+          </details>
+          <label class="check"><input type="checkbox" id="onscreen-title"> Show an opening title based on the dialogue</label>
+          <label for="closing-cta">Closing call to action <small>Last 2.8 seconds</small></label>
+          <input id="closing-cta" type="text" maxlength="72" list="cta-options" placeholder="Optional on-screen text">
+          <datalist id="cta-options"></datalist>
+          <label class="check" id="rotate-row" hidden><input type="checkbox" id="rotate-ctas"> Rotate approved closing lines across clips in this batch</label>
+          <div id="campaign-results" class="source-info" hidden aria-live="polite"></div>
+          <div id="campaign-confirmations" hidden>
+            <div id="campaign-source-picker" hidden>
+              <label for="campaign-source">Select campaign recording</label>
+              <select id="campaign-source"><option value="">Choose a recording</option></select>
+              <p id="campaign-source-note" class="hint" role="status"></p>
+            </div>
+            <label class="check" id="source-confirmation-row"><input type="checkbox" id="source-confirmed"> I verified the selected campaign recording, its usage rights and the exact allowed time range</label>
+            <label class="check"><input type="checkbox" id="campaign-reviewed"> I reviewed the rules and confirmed permission for AI editing</label>
+          </div>
+          <p class="hint">Imported values are drafts. Review all campaign requirements and account rules before submitting clips.</p>
+        </div>
+      </section>
+        </div>
+        <section class="panel requirements-panel" aria-labelledby="requirements-heading">
+          <div class="panel-head"><div><p class="section-kicker">02 / Format &amp; intelligence</p><h2 id="requirements-heading">Clip requirements</h2><p>Selections still need to be distinct and understandable.</p></div>
             <select id="preset" aria-label="Apply a preset"><option value="">Presets</option><option value="shorts">Shorts</option><option value="story">Story</option><option value="landscape">Landscape</option></select>
           </div>
           <div class="panel-body specs">
@@ -184,23 +190,32 @@
           </div>
         </section>
       </div>
-      <div class="form-footer"><p id="form-message" role="status">Review exports use MP4 with H.264 and AAC.</p><button type="submit" class="primary" id="start-job">Start processing</button></div>
+      <div class="form-footer"><div><strong>Ready to review your settings?</strong><p id="form-message" role="status">Review exports use MP4 with H.264 and AAC.</p></div><button type="submit" class="primary" id="start-job">Start processing <span aria-hidden="true">&rarr;</span></button></div>
     </form>
 
     <div class="workspace-bottom">
       <section class="panel activity" id="activity" aria-labelledby="activity-heading">
-        <div class="panel-head"><div><h2 id="activity-heading">Activity</h2><p>Processing stages and recent jobs.</p></div><button id="refresh-jobs" class="secondary" type="button">Refresh</button></div>
+        <div class="panel-head"><div><p class="section-kicker">Processing</p><h2 id="activity-heading">Activity</h2><p>Actual stages and recent jobs.</p></div><button id="refresh-jobs" class="secondary" type="button">Refresh</button></div>
         <div class="panel-body">
           <div id="status" role="status" aria-live="polite" class="status"><strong>No job selected</strong><p>Submit a recording to see processing details here.</p></div>
+          <div id="progress-panel" class="stage-progress" hidden><label for="stage-progress">Current stage</label><progress id="stage-progress" max="1" value="0"></progress></div>
           <div class="job-actions"><button id="cancel-job" type="button" class="secondary" hidden>Cancel</button><button id="retry-job" type="button" class="secondary" hidden>Retry</button></div>
           <ol id="events" class="events" aria-label="Stages"></ol>
           <input id="find-job" type="search" placeholder="Source, status or job ID" aria-label="Filter jobs"><div id="jobs" class="jobs"></div><p id="history-empty" class="hint" hidden></p><button type="button" id="older-jobs" hidden>Show 50 more</button>
         </div>
       </section>
       <section class="panel results" id="results" aria-labelledby="results-heading">
-        <div class="panel-head"><div><h2 id="results-heading">Results</h2><p>Play, trim, and review your exports.</p></div><div class="inline"><a id="download-approved" class="primary" hidden>Approved only</a><a id="download-all" class="secondary" hidden>All drafts (ZIP)</a></div></div>
-        <div class="panel-body"><p id="result-note">Clips will appear here after rendering.</p><div class="inline" id="result-tools" hidden><label for="clip-sort">Order</label><select id="clip-sort"><option value="rank">Rank</option><option value="time">Source time</option></select><label for="clip-filter">Show</label><select id="clip-filter"><option value="all">All</option><option value="pending">Awaiting decision</option><option value="uncertain">Revisit</option><option value="approve">Approved</option><option value="reject">Rejected</option><option value="timing">Fast captions</option><option value="creator">Missing name</option><option value="model">Model picks</option><option value="other">Other cuts</option></select></div><p id="decision-count" class="hint" role="status" hidden></p><section id="video-review" hidden aria-label="Video checks"></section>
-          <div id="clip-list" class="clip-list"></div></div>
+        <div class="panel-head"><div><p class="section-kicker">03 / Review</p><h2 id="results-heading">Results</h2><p>Play, trim, and review your exports.</p></div><div class="inline"><a id="download-approved" class="primary" hidden>Approved only</a><a id="download-all" class="secondary" hidden>All drafts (ZIP)</a></div></div>
+        <div class="panel-body">
+          <div id="result-metrics" class="result-metrics" hidden aria-label="Current clip inventory">
+            <div><strong id="metric-ready">0</strong><span>Reviewable drafts</span></div>
+            <div><strong id="metric-approved">0</strong><span>Approved</span></div>
+            <div><strong id="metric-diagnostic">0</strong><span>Framing diagnostics shown</span></div>
+            <div><strong id="metric-missing">0</strong><span>Missing previews</span></div>
+          </div>
+          <p id="result-note">Clips will appear here after rendering.</p><div class="inline" id="result-tools" hidden><label for="clip-sort">Order</label><select id="clip-sort"><option value="rank">Rank</option><option value="time">Source time</option></select><label for="clip-filter">Show</label><select id="clip-filter"><option value="all">All</option><option value="pending">Awaiting decision</option><option value="diagnostic">Framing diagnostics</option><option value="missing">Missing preview</option><option value="uncertain">Revisit</option><option value="approve">Approved</option><option value="reject">Rejected</option><option value="timing">Fast captions</option><option value="creator">Missing name</option><option value="model">Model picks</option><option value="other">Other cuts</option></select></div><p id="decision-count" class="hint" role="status" hidden></p><section id="video-review" hidden aria-label="Video checks"></section>
+          <div id="clip-list" class="clip-list"></div>
+          <div id="results-empty" class="empty-result"><div class="empty-mark" aria-hidden="true"><span></span><span></span><span></span></div><strong>No clips to review yet</strong><p>Start a recording or select a completed job from Activity.</p></div></div>
       </section>
     </div>
   </main>

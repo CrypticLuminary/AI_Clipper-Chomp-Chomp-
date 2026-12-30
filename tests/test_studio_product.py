@@ -97,7 +97,19 @@ def test_local_timeline_uses_direct_images_and_cited_turns(monkeypatch):
     assert "enum" not in SPOTS["properties"]["events"]["items"]["properties"]["turn"]
 
 
-def test_sections_in_source_time_and_prefetch(tmp_path,monkeypatch):
+def test_rolling_select_ignores_a_higher_score_framing_diagnostic():
+    candidate = dict(start_ms=1000,end_ms=9000,anchor_ms=3000,score=.5)
+    draft = dict(preview="draft.mp4",visual_disposition="NEEDS_REVIEW",
+                 candidate=candidate,window_start_ms=0)
+    diagnostic = dict(draft,preview="diagnostic.mp4",visual_disposition="NEEDS_FRAMING",
+                      candidate=dict(candidate,score=.9))
+    req = ClipControl(mode="EXACT",clips=1)
+
+    assert rolling.select([draft,diagnostic],req)==[draft]
+
+
+@pytest.mark.parametrize("diagnostics_only",[False,True])
+def test_sections_in_source_time_and_prefetch(tmp_path,monkeypatch,diagnostics_only):
     assert list(rolling.windows(0,80,30,5))==[(0,30),(25,55),(50,80)]
     cmd = section_args(["yt-dlp","--max-filesize","20","--",URL],1000,901234)
     assert "*1.000-901.234" in cmd and "--max-filesize" not in cmd
@@ -120,17 +132,43 @@ def test_sections_in_source_time_and_prefetch(tmp_path,monkeypatch):
         dest.write_text("[0,600000]")
     monkeypatch.setattr(rolling,"verify_local",verify)
     monkeypatch.setattr(rolling,"join",assemble)
+    wanted=[]
     def process(media,*args,**kwargs):
         assert second.wait(5)
         assert media.exists()
-        return dict(job_id="test",candidate_count=1,clips=[dict(preview="done",candidate=dict(
-            start_ms=1000,end_ms=9000,anchor_ms=3000,score=80))])
+        wanted.append(kwargs["requirements"].clips)
+        if diagnostics_only:
+            clips=[dict(preview=f"diagnostic-{i}",visual_disposition="NEEDS_FRAMING",
+                        candidate=dict(start_ms=1000+i*10000,end_ms=9000+i*10000,
+                                       anchor_ms=3000+i*10000,score=80)) for i in range(3)]
+        else:
+            # Older manifests did not include a visual disposition.
+            clips=[dict(preview="done",candidate=dict(start_ms=1000,end_ms=9000,
+                                                      anchor_ms=3000,score=80))]
+        return dict(job_id="test",candidate_count=len(clips),clips=clips)
     monkeypatch.setattr(rolling,"process",process)
-    req=ClipControl(mode="EXACT",clips=2)
+    req=ClipControl(mode="EXACT",clips=4 if diagnostics_only else 2)
     cfg=dict(source=URL,section_minutes=10,context_minutes=1,rights_ref="test")
     monkeypatch.setattr(rolling.youtube,"duration",lambda *a:1140000)
-    result,_=rolling.run(store,jid,cfg,req,EvolutionConfig(),None,lambda *a,**kw:None)
-    assert [r["candidate"]["start_ms"] for r in result["clips"]]==[1000,541000]
+    result,path=rolling.run(store,jid,cfg,req,EvolutionConfig(),None,lambda *a,**kw:None)
+    saved=json.loads(path.read_text(encoding="utf-8"))
+    count=saved["count_result"]
+    assert count==result["count_result"]
+    assert store.status(jid)["produced"]==count["produced"]
+    store.update(jid,manifest=str(path))
+    studio=store.clips(jid)
+    assert studio["count_result"]==count
+    assert len(studio["clips"])==count["produced"]
+    if diagnostics_only:
+        assert result["clips"]==[]
+        assert (count["requested"],count["produced"],count["shortfall"])==(4,0,4)
+        assert count["framing_diagnostics"]==6
+        assert [r["candidate"]["start_ms"] for r in saved["framing_diagnostics"]]==[
+            1000,11000,21000,541000,551000,561000]
+        assert wanted==[3,4]  # Diagnostics do not consume the next section's quota.
+    else:
+        assert [r["candidate"]["start_ms"] for r in result["clips"]]==[1000,541000]
+        assert (count["produced"],count["shortfall"],count["framing_diagnostics"])==(2,0,0)
     assert fetched==[(0,540000),(540000,600000),(600000,1140000)]
     assert not list(store.folder(jid).glob("section*"))
     assert not list(store.folder(jid).glob("carry-*"))

@@ -81,6 +81,8 @@ class LiveOptions:
                 raise BridgeError("invalid_timeline", "Use an ISO timestamp with a UTC offset for broadcast start.") from None
 
 
+# Separate from the requested draft count. Bound diagnostic renders in long captures.
+MAX_FRAMING_DIAGNOSTICS = 24
 _SPOOL = re.compile(r"([0-9]{1,14})\.ts\Z", re.ASCII | re.IGNORECASE)
 
 
@@ -212,6 +214,8 @@ class RollingBuffer:
         self.folder, self.source, self.options, self.rights_ref = folder, source, options, rights_ref
         self.clock = BroadcastClock(options)
         self.rows, self.ready = [], []
+        self.framing_diagnostics = []
+        self._rendered_windows = set()
         self.pending = []
         self.unresolved = []
         self.session_segments = []
@@ -331,7 +335,8 @@ class RollingBuffer:
 
     def analyze(self, *, ended: bool):
         o = self.options
-        if not self.rows or not o.max_clips or len(self.ready) >= o.max_clips:
+        if (not self.rows or not o.max_clips or len(self.ready) >= o.max_clips
+                or len(self.framing_diagnostics) >= MAX_FRAMING_DIAGNOSTICS):
             return
         last = self.rows[-1]["end_ms"]
         if not ended and self.last_analysis is not None and last - self.last_analysis < max(4000, o.lookahead_seconds * 500):
@@ -347,7 +352,10 @@ class RollingBuffer:
         work = self.folder / "analyses" / key
         work.mkdir(parents=True, exist_ok=True)
         joined = work / "context.mp4"
-        self._window(rows, work, joined)
+        # A final pass may revisit a window already backing a rendered preview.
+        keep = work in self._rendered_windows
+        if not (keep and joined.is_file()):
+            self._window(rows, work, joined)
         start = rows[0]["start_ms"]
         transcript = work / "local-transcript.json"
         duration = probe(joined)["duration_ms"]
@@ -356,7 +364,8 @@ class RollingBuffer:
             lower = max(0, (control.source_start_ms or 0) - start)
             upper = min(duration, control.source_end_ms - start) if control.source_end_ms is not None else duration
             if upper - lower < control.bounds[0]:
-                joined.unlink(missing_ok=True)
+                if not keep:
+                    joined.unlink(missing_ok=True)
                 self._prune_inactive(work)
                 return
             control = replace(control, source_start_ms=lower, source_end_ms=upper)
@@ -371,7 +380,7 @@ class RollingBuffer:
         write_json(transcript, {"segments": timeline})
         ready_candidates = []
         visited = set()
-        keep = False
+        diagnosed = {(item["epoch"], item["start_ms"], item["end_ms"]) for item in self.framing_diagnostics}
         try:
             result = process(joined, work / "analysis", rights_ref=self.rights_ref, transcript_path=transcript,
                              render=False, limit=o.max_clips, audio_stream=self.options.audio_stream, layout=o.layout,
@@ -398,6 +407,9 @@ class RollingBuffer:
                 identifier = old["candidate_id"] if old else artifact_key(
                     [self.source.source_id, self.clock.epoch, left, right, c.get("transcript_excerpt")])[:24]
                 visited.add(identifier)
+                interval = (self.clock.epoch, left, right)
+                if interval in diagnosed:
+                    continue
                 candidate = {"candidate_id": identifier, "start_ms": left, "end_ms": right,
                              "epoch": self.clock.epoch, "clock_source": self.clock.source,
                              "window_start_ms": start, "candidate_ledger": result["candidate_ledger"],
@@ -416,17 +428,30 @@ class RollingBuffer:
                         audio_profile=control.audio_profile if control else "original",
                         caption_position=control.caption_position if control else "lower",
                         source_link=result.get("source_link"), requirements=control)
-                    keep = True
                     candidate["review_page"] = rendered["review_page"]
                     candidate["preview"] = rendered["preview"]
                     candidate["lifecycle"] = "RENDERED"
+                    if "visual_disposition" in rendered:
+                        candidate["visual_disposition"] = rendered["visual_disposition"]
+                    if candidate.get("visual_disposition") == "NEEDS_FRAMING":
+                        candidate.update(status="framing_diagnostic", review_manifest=rendered.get("review_manifest"))
+                        self.framing_diagnostics.append(candidate)
+                        diagnosed.add(interval)
+                        # Keep the diagnostic preview and ledger, not another full editable context copy.
+                        if len(self.framing_diagnostics) >= MAX_FRAMING_DIAGNOSTICS:
+                            break
+                        continue
+                    keep = True
+                    self._rendered_windows.add(work)
                 self.ready.append(candidate)
                 if len(self.ready) >= o.max_clips:
                     break
             for item in self.pending:
                 if item["candidate_id"] in visited:
                     continue
-                if ended or item["end_ms"] + o.lookahead_seconds * 1000 <= last:
+                if len(self.framing_diagnostics) >= MAX_FRAMING_DIAGNOSTICS:
+                    ready_candidates.append(item)
+                elif ended or item["end_ms"] + o.lookahead_seconds * 1000 <= last:
                     self.unresolved.append({**item, "status": "unresolved", "lifecycle": "UNRESOLVED",
                                             "reason": "not_selected_after_context"})
                 else:
@@ -444,7 +469,8 @@ class RollingBuffer:
         root = self.folder / "analyses"
         if root.resolve() != root:
             raise BridgeError("invalid_job", "Live analysis storage escapes its job directory.")
-        active = {Path(item["candidate_ledger"]).parents[2] for item in [*self.ready, *self.pending]}
+        active = {Path(item["candidate_ledger"]).parents[2]
+                  for items in (self.ready, self.pending, self.framing_diagnostics) for item in items}
         for entry in root.iterdir():
             if entry != current and entry not in active and entry.is_dir() and entry.resolve() == entry \
                     and re.fullmatch(r"[0-9a-f]{24}", entry.name):
@@ -535,6 +561,10 @@ def run_live(value: str, root: Path, *, rights_ref: str, confirmed: bool, feed_u
                 "discontinuities": buffer.discontinuities, "errors": buffer.errors,
                 "chunks": [{k: v for k, v in row.items() if k not in {"segments", "geometry", "transcript_cache"}}
                            for row in buffer.rows], "pending": buffer.pending, "ready": buffer.ready,
+                "framing_diagnostics": [
+                    {**item, "source_window_retained": Path(item["candidate_ledger"]).parents[2] in buffer._rendered_windows}
+                    for item in buffer.framing_diagnostics
+                ],
                 "unresolved": buffer.unresolved, "session_utterances": len(buffer.session_segments)}
 
     try:
@@ -570,11 +600,16 @@ def run_live(value: str, root: Path, *, rights_ref: str, confirmed: bool, feed_u
                         buffer.push(chunk, remote=bool(feed_url), cancel=check, opener=opener)
                         last_seen = monotonic()
                         update(status="running", reconnects=reconnects, **snapshot(buffer))
-                if ended and (not chunks or (buffer.clock.next_sequence or 0) > chunks[-1].sequence):
-                    buffer.analyze(ended=True)
+                finished = ended and (not chunks or (buffer.clock.next_sequence or 0) > chunks[-1].sequence)
+                buffer.analyze(ended=finished)
+                if len(buffer.framing_diagnostics) >= MAX_FRAMING_DIAGNOSTICS:
+                    buffer.expire_pending("framing_diagnostic_limit")
+                    update(status="stopped", stop_reason="framing_diagnostic_limit",
+                           reconnects=reconnects, **snapshot(buffer))
+                    return state
+                if finished:
                     update(status="ended", stop_reason="producer_ended", reconnects=reconnects, **snapshot(buffer))
                     return state
-                buffer.analyze(ended=False)
                 update(status="running", reconnects=reconnects, **snapshot(buffer))
                 delay = max(opts.poll_seconds, min(30, target / 2 if target else 0))
             except BridgeError as exc:

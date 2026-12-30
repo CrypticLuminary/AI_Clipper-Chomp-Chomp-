@@ -185,6 +185,19 @@ def annotate(rows, profile, settings):
             notes.append("Overlaps another cut")
         if r.get("visual_disposition")=="NEEDS_FRAMING":
             notes.append("Needs reframing")
+        if profile:
+            from .campaign import campaign_readiness
+            readiness = campaign_readiness(profile,r)
+            r["campaign_readiness"] = readiness
+            for blocker in readiness["blocking_reasons"]:
+                notes.append("Campaign blocked: " + blocker["message"])
+                if blocker["code"]=="creator_unverified" and "creator" in checks:
+                    checks["creator"] = "verify name"
+            resolution = r.get("title_resolution") or {}
+            if resolution.get("requested") and not resolution.get("resolved"):
+                reasons = resolution.get("rejections") or {}
+                detail = ", ".join(code.replace("_"," ") for code in reasons)
+                notes.append("Title abstained: " + (detail or resolution.get("reason","no safe title").replace("_"," ")))
         r["video_review"] = {"checks":checks,"notes":notes}
         timing = r.pop("_caption_review", None)
         if timing and r["captions"]:

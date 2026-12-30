@@ -2,10 +2,21 @@
 from html.parser import HTMLParser
 from io import BytesIO
 from hashlib import sha256
+from urllib.parse import urlsplit
 import re
 
 from ..streambridge.network import open_media
-from ..streambridge.source import resolve, BridgeError
+from ..streambridge.source import resolve, BridgeError, DRIVE_HOSTS
+
+
+UNSUPPORTED_DRIVE = "[unsupported-drive-link]"
+
+
+def is_drive_link(link):
+    try:
+        return urlsplit(link).hostname in DRIVE_HOSTS | {"docs.google.com"}
+    except ValueError:
+        return False
 
 
 def clock_ms(raw):
@@ -98,10 +109,13 @@ class TextPage(HTMLParser):
         elif tag == "a" and self.anchor and not self.hidden:
             try:
                 ref = resolve(self.anchor)
-                if ref.platform in {"youtube","twitch"}:
+                if ref.platform in {"youtube","twitch","google_drive"}:
                     self.parts.append(" "+ref.canonical_url+" ")
             except (ValueError,BridgeError):
-                pass
+                if is_drive_link(self.anchor):
+                    # Preserve the fact of an unsupported link without leaking
+                    # a resource key or other private query in an anchor.
+                    self.parts.append(" "+UNSUPPORTED_DRIVE+" ")
             self.anchor = None
         elif tag in {"p", "li", "div", "h1", "h2", "h3"}:
             self.parts.append("\n")
@@ -121,6 +135,8 @@ def extract(brief, url=None, *, pages=()):
     suggestions = []
     priorities = []
     in_ctas = False
+    in_sources = False
+    ambiguous_social = False
     conflicts = []
     minimum, maximum = [], []
     notes = {
@@ -135,24 +151,70 @@ def extract(brief, url=None, *, pages=()):
         "Verify the creator, context, language and originality":r"creator|english|central|originality|original footage|hook|focus on",
         "Check music rights or add the required platform sound manually":r"soundtrack|music|native sound",
     }
+    social_prefix = re.compile(
+        r"^[ \t]*(?:(?:required|exact|mandatory) )?(?:social(?: media)?|post) captions?\b",re.I)
+
     def statements():
-        for loc, digest, content in pages or [(None,None,brief)]:
-            content = re.sub(r"(?<=\w)[ \t]*\r?\n[ \t]*(?=#[\w]+)", " ", content)
+        def ordinary(loc,digest,lines):
+            content = re.sub(r"(?<=\w)[ \t]*\r?\n[ \t]*(?=#[\w]+)", " ", "\n".join(lines))
             for line in re.split(r"[\r\n;]+|(?<=[.!?])\s+(?=[A-Z])",content):
-                yield loc, digest, line
+                yield loc, digest, line, False
+        for loc, digest, content in pages or [(None,None,brief)]:
+            lines = content.splitlines()
+            pending = []
+            for i, raw in enumerate(lines):
+                if not social_prefix.match(raw):
+                    pending.append(raw)
+                    continue
+                yield from ordinary(loc,digest,pending)
+                pending = []
+                following = lines[i+1].strip() if i+1 < len(lines) else ""
+                # A nonempty unlabelled next line could be continuation copy.
+                # Only another recognizable campaign clause is a clear boundary.
+                continuation = bool(following and not (social_prefix.match(following) or re.match(
+                    r"^(?:required|mandatory|approved|allowed|permitted|source|clips?|videos?|captions?|subtitles?|include|must|no|minimum|maximum)\b",
+                    following,re.I)))
+                prior = next((part.strip() for part in reversed(lines[:i]) if part.strip()),"")
+                platform_heading = re.fullmatch(r"(?:for )?(?:tiktok|instagram(?: reels)?|youtube(?: shorts)?|facebook)\s*:?",prior,re.I)
+                continuation = continuation or bool(platform_heading)
+                # Preserve literal spacing and punctuation; do not split a
+                # social-copy line into unrelated campaign directives.
+                yield loc, digest, raw, not continuation
+            yield from ordinary(loc,digest,pending)
 
     last_page = None
     priority = None
     chosen_format = None
     buildup = []
     creator_first = False
-    for locator, digest, line in statements():
+    for locator, digest, line, literal_line in statements():
+        raw_line = line
         if locator != last_page:
-            last_page, in_ctas = locator, False
+            last_page, in_ctas, in_sources = locator, False, False
         line = " ".join(line.split())
         if not line or len(line) > 500:
             continue
         lower = line.lower().replace("\u2013","-").replace("\u2014","-")
+        if re.fullmatch(r"(?:allowed|approved|permitted) (?:sources?|recordings?|videos?|footage)\s*:?",lower):
+            in_sources = True
+            continue
+        listed_source = in_sources and bool(re.fullmatch(
+            r"(?:[-*] |\d+[.)] )?(?:https://[^\s<>]+|\[unsupported-drive-link\])(?: +(?:https://[^\s<>]+|\[unsupported-drive-link\]))*",line,re.I))
+        if not listed_source:
+            in_sources = False
+        if social_prefix.match(raw_line):
+            reminders.append("Review exact social caption separately from video subtitles - " + line)
+            literal = re.fullmatch(r"[ \t]*(?:required|exact|mandatory) (?:social(?: media)?|post) caption:[ \t]*(\S(?:.*\S)?)[ \t]*",raw_line,re.I)
+            if (literal_line and literal and not re.search(
+                    r"\b(?:if|unless|or|either|depending|example|option|tiktok|instagram|youtube|facebook)\b|[{}\[\]]",
+                    literal[1],re.I)):
+                item = dict(field="post_caption",value=literal[1],evidence=raw_line)
+                if locator:
+                    item.update(locator=locator,sha256=digest)
+                found.append(item)
+            else:
+                ambiguous_social = True
+            continue
         if priority and (re.match(r"^\d+[.)]\s+",line) or
                          re.fullmatch(r"[\w &/-]{1,42} (?:style|format|clips?)",lower)):
             priority = None
@@ -214,14 +276,28 @@ def extract(brief, url=None, *, pages=()):
                          "comebacks","clutch plays","funny moments","surprises","punchlines"):
                 if re.search(rf"\b{term}\b",lower):
                     priorities.append(term)
-        if re.search(r"\b(?:source|vod|recording|allowed footage|use only|approved video|stream link)\b",lower):
-            for link in re.findall(r"https://[^\s<>]+",line):
+        if listed_source or re.search(r"\b(?:sources?|vod|recordings?|allowed footage|use only|approved videos?|stream link)\b",lower):
+            explicit = listed_source or bool(re.match(
+                r"^(?:(?:allowed|approved|permitted) (?:sources?|recordings?|videos?|footage)\b|use only\b)",lower))
+            # Drive files might be logos, images or reference PDFs. Only a
+            # positive recording-specific clause or approved list can nominate one.
+            drive_source = listed_source or bool(re.match(
+                r"^(?:(?:allowed|approved|permitted) (?:sources?|recordings?|videos?|footage)\b|use only\b[^:]*\b(?:sources?|recordings?|videos?|footage)\b)",lower))
+            drive_source = drive_source and not re.search(r"\b(?:logo|watermark|asset|template|soundtrack)\b",lower)
+            if drive_source and UNSUPPORTED_DRIVE in lower:
+                conflicts.append("source")
+                reminders.append("Resolve unsupported Google Drive recording link; use a concrete authorized file.")
+            for link in re.findall(r"https?://[^\s<>]+",line):
                 try:
                     desc = resolve(link.rstrip(".,;)"))
                 except (ValueError,BridgeError):
+                    if drive_source and is_drive_link(link):
+                        conflicts.append("source")
+                        reminders.append("Resolve unsupported Google Drive recording link; use a concrete authorized file.")
                     continue
-                if desc.platform in {"youtube","twitch"}:
+                if desc.platform in {"youtube","twitch"} or desc.platform == "google_drive" and drive_source:
                     add("source",desc.canonical_url)
+                    found[-1]["explicit_alternative"] = explicit
         if re.search(r"\b(?:allowed|approved|permitted|source|stream|vod|interval|timestamps?|use only|clip only)\b",lower):
             for stamp in re.findall(rf"\b(?:from|after|starting at)\s+({CLOCK})\s+(?:onwards?|forward|to the end)\b",lower):
                 add("range",[clock_ms(stamp),None])
@@ -310,7 +386,20 @@ def extract(brief, url=None, *, pages=()):
         else:
             found.append(dict(field="duration",value=[lo,hi],evidence=" / ".join(v for _,v in minimum+maximum)[:500]))
     unique = {}
+    source_rows = [row for row in found if row["field"] == "source"]
+    alternatives = list(dict.fromkeys(row["value"] for row in source_rows))
+    if len(alternatives) > 1 and all(row["explicit_alternative"] for row in source_rows):
+        # Only explicitly enumerated alternatives may be unioned. Without a
+        # source association, a timestamp constraint is ambiguous.
+        if any(row["field"] == "range" for row in found):
+            conflicts.append("range")
+        unique["sources"] = dict(field="sources",value=alternatives,
+            evidence=" / ".join(row["evidence"] for row in source_rows)[:500],
+            source_options=source_rows)
+        reminders.append("Select one listed campaign recording and confirm its individual source rights.")
+        found = [row for row in found if row["field"] != "source"]
     for row in found:
+        row.pop("explicit_alternative",None)
         field = row["field"]
         if field in unique and field in {"hashtags","mentions"}:
             unique[field].setdefault("evidence_items", [
@@ -322,6 +411,8 @@ def extract(brief, url=None, *, pages=()):
             conflicts.append(field)
         else:
             unique[field] = row
+    if ambiguous_social:
+        unique.pop("post_caption",None)
     if "range" in unique and "source" not in unique:
         conflicts.append("range")
     if "ai" in unique and re.search(r"\bai(?: editing)? (?:is )?(?:allowed|permitted)\b",brief,re.I):

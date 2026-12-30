@@ -9,7 +9,7 @@ const ms = id => number(id) === null ? null : Math.round(1000 * number(id));
 const terminal = new Set(["completed", "partial", "failed", "cancelled"]);
 const state = { token: "", presets: {}, job: null, rendered: null, edit: null, upload: new Map(), inspected: null };
 const names = {resolving_source:"Resolving source", acquiring_media:"Acquiring media", processing_source:"Checking source",
-  reading_transcript:"Reading transcript", running_story_editor:"Running story editor",
+  reading_transcript:"Reading transcript", running_story_editor:"Running story editor", local_editor_backend:"Local AI backend confirmed", local_editor_cpu_fallback:"GPU startup failed; using CPU",
   optimizing_boundaries:"Optimizing boundaries", preparing_review:"Preparing review"};
 const pretty = value => names[value] || String(value || "").replaceAll("_", " ").replace(/^\w/, c => c.toUpperCase());
 const sec = value => Number.isFinite(value) ? (value/1000).toFixed(3).replace(/\.?0+$/, "") : "—";
@@ -66,7 +66,7 @@ function link(text, url) {
 
 async function inspectSource() {
   const url = input("source-url");
-  if (!url) return announce("Enter a Twitch or YouTube URL.", true);
+  if (!url) return announce("Enter a YouTube, Twitch or Google Drive link.", true);
   const area = by("source-info");
   area.hidden = false;
   area.replaceChildren(el("p", "Resolving source…"));
@@ -91,11 +91,13 @@ async function inspectSource() {
     if (live && !original && !by("video-file").files.length) setMode("live");
     if (s.live_status === "completed" && !input("feed-url")) setMode("recording");
     area.replaceChildren(summary, el("p", live ? "Live broadcast. Attach a creator HLS feed to capture clips." :
+      s.platform === "google_drive" ? "Studio can attempt a directly downloadable public Drive original. Restricted, folder, or confirmation-page links need an authorized local original. Do not change sharing permissions." :
       s.platform === "youtube" ? "Import a permitted recording directly or attach your original file." :
       "Attach a creator original to render clips. The share link provides source information and platform playback."));
     const actions = el("div", undefined, "inline");
     if (s.canonical_url) {
-      const watch = link("Watch on " + (s.platform === "youtube" ? "YouTube" : "Twitch"), s.canonical_url);
+      const watch = link(s.platform === "google_drive" ? "Open in Google Drive" :
+        "Watch on " + (s.platform === "youtube" ? "YouTube" : "Twitch"), s.canonical_url);
       watch.target = "_blank";
       watch.rel = "noopener noreferrer";
       actions.append(watch);
@@ -121,7 +123,9 @@ async function inspectSource() {
       });
       actions.prepend(show);
     }
-  } catch (error) { area.replaceChildren(el("p", error.message, "error")); }
+  } catch (error) {
+    if (url === input("source-url")) area.replaceChildren(el("p", error.message, "error"));
+  }
 }
 
 for (const key of ["classic","minimal","arcade","reaction","ice","neon","sport","amber","paper","bold"])
@@ -132,7 +136,6 @@ by("section-minutes").addEventListener("change",()=>{
   by("section-options").hidden=!number("section-minutes");
   by("context-minutes").max=Math.min(10,number("section-minutes")/2 || 10);
 });
-by("campaign-profile").addEventListener("input",()=>{ by("campaign-reviewed").checked=false; by("source-confirmed").checked=false; });
 function showCaptionSettings() {
   by("caption-options").hidden = !by("captions").checked;
   by("edit-caption-options").hidden = !by("edit-captions").checked;
@@ -156,14 +159,58 @@ function requirements() {
     source_start_ms:ms("source-start"), source_end_ms:ms("source-end")};
 }
 
+function matchingCampaignSource(profile) {
+  const rows = Array.isArray(profile?.sources) ? profile.sources : [];
+  const matches = rows.filter(row => row?.url && row.url === input("source-url"));
+  return matches.length === 1 ? matches[0] : null;
+}
+function selectedCampaignIntervals(row) {
+  const start = ms("source-start") ?? 0, end = ms("source-end");
+  return (row?.intervals || []).filter(span => start >= span.start_ms &&
+    (span.end_ms === null || end !== null && end <= span.end_ms) &&
+    (end === null || end > start));
+}
+function syncCampaignSources() {
+  let profile;
+  try { profile = JSON.parse(input("campaign-profile")); } catch {}
+  const rows = Array.isArray(profile?.sources) ? profile.sources : [];
+  const select = by("campaign-source");
+  select.replaceChildren(new Option("Choose a listed recording",""));
+  for (const row of rows) if (row?.url)
+    select.add(new Option(row.url,row.url));
+  const selected = matchingCampaignSource(profile);
+  select.value = selected?.url || "";
+  by("campaign-source-picker").hidden = !rows.length;
+  by("source-confirmation-row").hidden = !rows.length;
+  by("source-confirmed").disabled = !selected;
+  if (!selected) by("source-confirmed").checked = false;
+  by("campaign-source-note").textContent = selected ?
+    "Selected recording only. Review its rights and time range before confirming." :
+    "Select one recording from the brief. Each source requires its own rights confirmation.";
+}
+by("campaign-source").addEventListener("change", () => {
+  const url = input("campaign-source");
+  let profile;
+  try { profile = JSON.parse(input("campaign-profile")); } catch { return; }
+  const selected = (profile?.sources || []).find(row => row?.url && row.url === url);
+  if (!selected || url === input("source-url")) { syncCampaignSources(); return; }
+  applySetting("source-url",url);
+  const interval = selected.intervals?.length === 1 ? selected.intervals[0] : null;
+  applySetting("source-start",interval ? interval.start_ms/1000 : "");
+  applySetting("source-end",interval?.end_ms != null ? interval.end_ms/1000 : "");
+  resetSourceReview();
+  clearSourceInspection();
+  syncCampaignSources();
+});
 function campaignProfile() {
   const profile = JSON.parse(input("campaign-profile"));
-  if (by("source-confirmed").checked && profile?.sources?.length === 1) {
-    const row = profile.sources[0];
+  const row = matchingCampaignSource(profile);
+  if (by("source-confirmed").checked && row) {
     if (row.rights_state === "unknown") row.rights_state = "confirmed";
-    for (const span of row.intervals || []) {
-      if (span.boundary_state === "unknown") span.boundary_state = "confirmed";
-    }
+    const matches = selectedCampaignIntervals(row);
+    // A confirmation is scoped to this exact source and one selected interval.
+    if (matches.length === 1 && matches[0].boundary_state === "unknown")
+      matches[0].boundary_state = "confirmed";
   }
   return profile;
 }
@@ -187,13 +234,19 @@ function resetCampaign() {
   clearTimeout(campaignTimer);
   campaignVersion++;
   campaignBusy = campaignFailed = false;
-  for (const {node,prop,prior,value,custom} of appliedFields)
+  const sourceBefore = [input("source-url"),input("source-start"),input("source-end")].join("\n");
+  for (const {node,prop,prior,value,custom} of [...appliedFields].reverse())
     if (node[prop] === value && !(custom && customStyle.has(custom))) node[prop] = prior;
+  if (sourceBefore !== [input("source-url"),input("source-start"),input("source-end")].join("\n")) {
+    resetSourceReview();
+    clearSourceInspection();
+  }
   appliedFields = [];
   by("campaign-profile").value = "";
   by("campaign-reviewed").checked = by("source-confirmed").checked = false;
   by("campaign-results").hidden = true;
   by("campaign-confirmations").hidden = true;
+  syncCampaignSources();
   by("cta-options").replaceChildren();
   by("rotate-row").hidden = true;
   by("rotate-ctas").checked = false;
@@ -205,6 +258,10 @@ function applySetting(id,value,prop="value") {
   const node = by(id), prior = node[prop];
   node[prop] = value;
   appliedFields.push({node,prop,prior,value:node[prop]});
+  if (["source-url","source-start","source-end"].includes(id) && prior !== node[prop]) {
+    resetSourceReview();
+    if (id === "source-url") clearSourceInspection();
+  }
 }
 async function importCampaign(payload) {
   resetCampaign();
@@ -254,7 +311,7 @@ async function importCampaign(payload) {
         if (!setting.value) applySetting("closing-cta","");
         else if (!input("closing-cta") && result.cta_options?.length) applySetting("closing-cta",result.cta_options[0]);
         area.append(el("p","Check the closing text. Choose another approved line for consecutive posts.","warning"));
-      } else if (setting.field === "source") applySetting("source-url",setting.value);
+      } else if (setting.field === "source") applySetting("source-url",result.profile.sources?.[0]?.url || setting.value);
       else if (setting.field === "range") {
         applySetting("source-start",setting.value[0]/1000);
         applySetting("source-end",setting.value[1] === null ? "" : setting.value[1]/1000);
@@ -296,7 +353,7 @@ async function importCampaign(payload) {
     }
     if (!result.settings.length) area.append(el("p", "No supported settings were recognized. Configure them manually."));
     if (result.conflicts.length) area.append(el("p", "Conflicting values need review: " + result.conflicts.join(", "), "warning"));
-    const missing = ["source","duration","aspect","captions","layout"].filter(k=>!result.settings.some(s=>s.field===k));
+    const missing = ["source","duration","aspect","captions","layout"].filter(k=>!result.settings.some(s=>s.field===k || k==="source" && s.field==="sources"));
     if (missing.length) area.append(el("p","Check manually · "+missing.join(", ")));
     if (result.review?.length) {
       const review = el("details");
@@ -307,6 +364,7 @@ async function importCampaign(payload) {
     area.append(el("p", result.notice, "warning"));
     by("campaign-profile").closest("details").open=false;
     by("campaign-confirmations").hidden=false;
+    syncCampaignSources();
     describeCount();
   } catch (error) {
     if (version !== campaignVersion) return;
@@ -330,10 +388,13 @@ by("campaign-brief").addEventListener("input",()=>{
   campaignFailed = !!(input("campaign-brief") || input("campaign-url"));
 });
 by("campaign-profile").addEventListener("input",()=>{
+  by("campaign-reviewed").checked=false;
+  resetSourceReview();
   clearTimeout(campaignTimer);
   campaignVersion++;
   campaignBusy = false;
   by("campaign-confirmations").hidden=!input("campaign-profile");
+  syncCampaignSources();
   campaignFailed = !input("campaign-profile") && !!input("campaign-url");
 });
 by("detach-campaign").onclick = () => {
@@ -397,6 +458,14 @@ async function submit(event) {
       throw new Error("Review the campaign settings and confirm permission for AI editing.");
     }
     const extra = kind==="recording" ? input("more-links").split(/\s+/).filter(Boolean) : [];
+    if (campaign?.sources?.length) {
+      const selected = matchingCampaignSource(campaign);
+      if (!selected || selected.rights_state !== "confirmed")
+        throw new Error("Choose one listed campaign recording and confirm its individual rights.");
+      if (selected.intervals?.length && !selectedCampaignIntervals(selected).some(span=>span.boundary_state==="confirmed"))
+        throw new Error("Select and confirm a time range within one authorized interval.");
+      if (extra.length) throw new Error("Submit each rights-confirmed campaign recording independently.");
+    }
     if (extra.length && (!youtube || by("transcript-file").files.length))
       throw new Error("Use a YouTube URL above and automatic transcription for a multi-link queue.");
     const links = [...new Set([input("source-url"),...extra])];
@@ -491,6 +560,9 @@ async function selectJob(id) {
   by("download-all").hidden = true;
   by("download-approved").hidden = true;
   by("result-tools").hidden = true;
+  by("result-metrics").hidden = true;
+  by("results-empty").hidden = false;
+  by("progress-panel").hidden = true;
   by("decision-count").hidden = true;
   by("results-heading").textContent="Results";
   by("clip-filter").value = "all";
@@ -509,6 +581,9 @@ async function refresh() {
   let message = errorText || [
     details.sections ? "Section " + details.section + " of " + details.sections : null,
     details.model ? "Qwen " + details.model.toUpperCase() : null,
+    details.backend === "cuda" ? (Number.isInteger(details.gpu_layers) && Number.isInteger(details.total_layers)
+      ? "CUDA: " + details.gpu_layers + "/" + details.total_layers + " layers verified" : "CUDA requested") :
+      details.backend === "cpu" ? "CPU backend" : null,
     details.transcript_total_ms ? sourceClock(details.transcript_completed_ms) + " of " +
       sourceClock(details.transcript_total_ms) + " transcribed" : null,
     details.current_clip ? "Rendering " + details.current_clip + " of " + details.selected : null,
@@ -535,6 +610,15 @@ async function refresh() {
     status.replaceChildren(el("strong", stage), el("p", message, data.error ? "error" : ""), timer);
   }
   const finished = terminal.has(data.status);
+  // Only directly measured progress for the current stage, never an overall ETA.
+  const pairs = [[details.transcript_completed_ms,details.transcript_total_ms],
+    [details.scenes_reviewed,details.scenes_total]];
+  const measured = !finished && pairs.find(([n,d])=>Number.isFinite(n) && Number.isFinite(d) && d>0 && n>=0 && n<=d);
+  by("progress-panel").hidden = !measured;
+  if (measured) {
+    by("stage-progress").max=measured[1];
+    by("stage-progress").value=measured[0];
+  }
   const startedAt = Date.parse(data.created_at);
   const stageAt = Date.parse(data.stage_started_at);
   const endAt = finished ? (Number.isFinite(stageAt) ? stageAt : Date.parse(data.updated_at)) : Date.now();
@@ -660,15 +744,39 @@ async function renderClips(id) {
   if (state.job !== id) return;
   by("download-all").hidden = !data.clips.some(c => c.has_video);
   by("download-all").href = "/api/jobs/" + id + "/zip";
-  const approved=data.clips.filter(c=>c.has_video && c.feedback?.decision==="approve").length;
+  // Current rows may include diagnostics or revised previews. The original run
+  // count describes the manifest at creation, not the current revision list.
+  const ready = data.clips.filter(c => c.has_video && c.visual_disposition !== "NEEDS_FRAMING");
+  const diagnostics = data.clips.filter(c => c.visual_disposition === "NEEDS_FRAMING").length;
+  const noPreview = data.clips.filter(c => !c.has_video && c.visual_disposition !== "NEEDS_FRAMING").length;
+  const recordedDiagnostics = data.count_result?.framing_diagnostics;
+  const approved=ready.filter(c=>c.feedback?.decision==="approve").length;
+  by("result-metrics").hidden=false;
+  by("metric-ready").textContent=String(ready.length);
+  by("metric-approved").textContent=String(approved);
+  by("metric-diagnostic").textContent=String(diagnostics);
+  by("metric-missing").textContent=String(noPreview);
+  by("results-empty").hidden=true;
   by("download-approved").hidden=!approved;
   by("download-approved").textContent="Approved only ("+approved+")";
   by("download-approved").href="/api/jobs/"+id+"/approved-zip";
-  const suffix = data.count_result?.shortfall ? " · Shortfall " + data.count_result.shortfall + ". " + data.count_result.explanation : "";
+  const shortfallLabel = Number.isInteger(data.count_result?.produced) && data.count_result.produced !== ready.length
+    ? "Original run: Shortfall " : "Shortfall ";
+  const suffix = data.count_result?.shortfall ? " · " + shortfallLabel + data.count_result.shortfall + ". " + data.count_result.explanation : "";
   const label = data.count_result?.mode === "EXACT" ? " exact-count drafts ready for review" :
     data.count_result?.mode === "STORY" ? " story candidates ready for review" : " clips ready for review";
-  announce(data.clips.length ? data.clips.length + label + suffix :
-    "No candidates met the requirements." + suffix, false, "result-note");
+  const notes = [];
+  const campaignRows = ready.filter(c=>c.campaign_readiness);
+  if (campaignRows.length) {
+    const blocked = campaignRows.filter(c=>c.campaign_readiness.state==="blocked").length;
+    notes.push(blocked + " of " + campaignRows.length + " reviewable drafts blocked by campaign title or creator requirements. Campaign drafts still need manual compliance review.");
+  }
+  if (diagnostics) notes.push(diagnostics + " framing diagnostic" + (diagnostics === 1 ? "" : "s") + " in this list.");
+  if (noPreview) notes.push(noPreview + " clip" + (noPreview === 1 ? "" : "s") + " without a preview.");
+  if (recordedDiagnostics > 0 && recordedDiagnostics !== diagnostics)
+    notes.push("Original run recorded " + recordedDiagnostics + " framing diagnostic" + (recordedDiagnostics === 1 ? "" : "s") + ".");
+  const headline = data.clips.length ? ready.length + label + "." : "No candidates met the requirements.";
+  announce([headline + suffix, ...notes].join(" "), false, "result-note");
   if (data.count_result?.editor_model) {
     const c = data.count_result;
     if (c.editor_model) by("result-note").append(" Qwen "+c.editor_model.toUpperCase()+"."+(c.switches?.length ? " "+c.switches.join(". ")+".":""));
@@ -685,6 +793,8 @@ async function renderClips(id) {
     const filter = input("clip-filter");
     const items = data.clips.filter(c => {
       if (filter==="pending") return !c.feedback;
+      if (filter==="diagnostic") return c.visual_disposition==="NEEDS_FRAMING";
+      if (filter==="missing") return !c.has_video && c.visual_disposition!=="NEEDS_FRAMING";
       if (filter==="timing") return c.video_review?.checks?.captions==="check timing";
       if (filter==="creator") return c.video_review?.checks?.creator==="verify name";
       if (["approve","reject","uncertain"].includes(filter)) return c.feedback?.decision===filter;
@@ -740,7 +850,8 @@ function seekClip(video, at) {
 }
 
 function clipCard(id, clip) {
-  const card = el("article", undefined, "clip-card");
+  const card = el("article", undefined, "clip-card" +
+    (clip.visual_disposition==="NEEDS_FRAMING" ? " diagnostic" : !clip.has_video ? " missing-preview" : ""));
   const root = "/api/jobs/" + id + "/clips/" + clip.index + "/";
   if (clip.has_video) {
     const video = el("video");
@@ -761,8 +872,9 @@ function clipCard(id, clip) {
   text.append(el("h3", String(clip.index).padStart(2,"0")+"  "+(clip.onscreen_title || clip.title || "Untitled")));
   text.append(el("p", sourceClock(clip.start_ms) + "–" + sourceClock(clip.end_ms) + " · " +
     sec(clip.media_duration_ms ?? clip.end_ms - clip.start_ms) + " s" +
-    (clip.width && clip.height ? " · " + clip.width + "×" + clip.height : "")));
+    (clip.width && clip.height ? " · " + clip.width + "×" + clip.height : ""), "clip-timing"));
   const label = clip.visual_disposition === "NEEDS_FRAMING" ? "Framing diagnostic · reframe the clip" :
+    !clip.has_video ? "No preview available" :
     clip.revision ? "Revised clip · review again" :
     clip.ranking_method === "batch_story" && clip.dialogue_only ? "Dialogue review · check visuals" :
     clip.ranking_method === "batch_story" ? "Story reviewed in two passes" :
@@ -867,6 +979,7 @@ function clipCard(id, clip) {
   feedback.open=!!note.value;
   text.append(feedback);
   for (const [text, decision] of [["Approve","approve"],["Revisit","uncertain"],["Reject","reject"]]) {
+    if (decision === "approve" && (!clip.has_video || clip.visual_disposition === "NEEDS_FRAMING")) continue;
     actions.append(button(text, async () => {
       const sent = note.value;
       const controls = actions.querySelectorAll("button");
@@ -1073,8 +1186,19 @@ by("edit-form").addEventListener("submit", async event => {
 });
 
 by("job-form").addEventListener("submit", submit);
+function clearSourceInspection() {
+  state.inspected=null;
+  by("source-info").hidden=true;
+  by("source-info").replaceChildren();
+}
 for (const field of ["source-url","media-url","source-start","source-end","feed-url"])
-  by(field).addEventListener("input",resetSourceReview);
+  by(field).addEventListener("input",()=>{
+    resetSourceReview();
+    if (field==="source-url") {
+      clearSourceInspection();
+      syncCampaignSources();
+    }
+  });
 by("inspect-button").addEventListener("click", inspectSource);
 function bytesLabel(n) {
   return n>=1073741824 ? (n/1073741824).toFixed(1)+" GiB" : (n/1048576).toFixed(1)+" MiB";
@@ -1153,6 +1277,7 @@ for (const id of ["clip-count","duration-min","campaign-min","count-mode","overl
 describeCount();
 
 function setMode(mode) {
+  if (by("recording-fields").hidden !== (mode === "live")) resetSourceReview();
   const exact = by("count-mode").querySelector('[value="EXACT"]');
   by("count-mode").querySelector('[value="STORY"]').disabled = mode === "live";
   exact.disabled = mode === "live";
@@ -1167,6 +1292,7 @@ document.querySelectorAll("input[name=source-mode]").forEach(node => node.addEve
 by("preset").addEventListener("change", () => {
   const p = state.presets[input("preset")];
   if (!p) return;
+  const rangeBefore = [input("source-start"),input("source-end")].join("\n");
   const fields = {aspect:p.aspect,resolution:p.resolution,layout:p.layout || "shorts",
     "clip-count":p.clips,"count-mode":p.mode,"campaign-min":p.campaign_min_ms/1000,"campaign-max":p.campaign_max_ms/1000,
     "source-start":p.source_start_ms == null ? "" : p.source_start_ms/1000,
@@ -1175,6 +1301,7 @@ by("preset").addEventListener("change", () => {
     "reasoning-calls":p.reasoning_calls ?? "", "reasoning-seconds":p.reasoning_seconds ?? 600,
     "duration-min":p.min_ms/1000,"duration-max":p.max_ms/1000,"duration-pref":p.preferred_ms == null ? "" : p.preferred_ms/1000};
   for (const [id,value] of Object.entries(fields)) if (value !== undefined && !Number.isNaN(value)) by(id).value = value;
+  if (rangeBefore !== [input("source-start"),input("source-end")].join("\n")) resetSourceReview();
   by("dialogue-only").checked = !!p.dialogue_only;
   by("onscreen-title").checked = !!p.onscreen_title;
   by("closing-cta").value = p.closing_cta || "";
@@ -1225,8 +1352,9 @@ request("/api/session").then(data => {
   by("original-choice").hidden = !caps.original_picker;
   copyBudget = caps.copy_budget;
   showRecording();
-  if (!caps.youtube) by("import-hint").textContent = "For YouTube links, run Setup-YouTube.cmd once and restart Studio. Only download permitted recordings.";
-  else if (!caps.javascript) by("import-hint").textContent = "YouTube import needs a supported Deno or Node.js runtime.";
+  const driveHelp = " A directly downloadable public Drive original can be attempted; restricted files need an authorized local original.";
+  if (!caps.youtube) by("import-hint").textContent = "For YouTube links, run Setup-YouTube.cmd once and restart Studio." + driveHelp;
+  else if (!caps.javascript) by("import-hint").textContent = "YouTube import needs a supported Deno or Node.js runtime." + driveHelp;
   const localStory = caps.local_story;
   if (localStory) {
     const models = Object.keys(localStory.models).filter(k=>localStory.models[k]);

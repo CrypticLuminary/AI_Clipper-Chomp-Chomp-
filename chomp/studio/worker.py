@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from time import monotonic
 import sys
 
 from ..artifacts import artifact_lock, write_json
@@ -46,7 +47,8 @@ def prepare_media(store,jid,cfg,secrets,tick):
                            youtube_quality=cfg.get("youtube_quality", "1080"),
                            twitch_download=cfg.get("twitch_download", False),
                            progress=lambda s: tick("acquiring_media", bytes_received=s.get("bytes_received"),
-                                                    bytes_total=s.get("bytes_total")))
+                                                    bytes_total=s.get("bytes_total"),
+                                                    _force_progress=s.get("status") in {"completed","failed","cancelled"}))
         path, link = acquired.path, acquired.provenance()
     if not path:
         raise BridgeError("media_unavailable", "Attach an authorized recording or creator media URL.")
@@ -60,12 +62,12 @@ def recording(store, jid, cfg, secrets, requirements, tick):
             raise ValueError("Story mode requires a Director")
         if cfg.get("local_director") and not cfg.get("local_model"):
             _ = provider.fingerprint
-        if store.status(jid).get("retry_of"):
+        if store.status(jid).get("retry_of") or (cfg.get("_adaptive") and os.getenv("CHOMP_LLAMA_GPU_RUNTIME") == "1"):
             from dataclasses import replace
             evolution = replace(evolution, retry=jid)
         elif requirements.dialogue_only and cfg.get("_port") and cfg.get("local_model") in ("4b","9b"):
             from ..local_runtime import server_path
-            provider.cache_dialogue(store.root/"runs"/".analysis"/"dialogue",cfg["local_model"],server_path())
+            provider.cache_dialogue(store.root/"runs"/".analysis"/"dialogue",cfg["local_model"],Path(cfg.get("_runtime_executable") or server_path()))
     if cfg.get("section_minutes"):
         from .rolling import run
         return run(store,jid,cfg,requirements,evolution,provider,tick)
@@ -87,7 +89,8 @@ def models(cfg, requirements):
         from ..story_provider import LocalDirector
         # The trial ranker can suggest misleading edges. Enable only for deliberate comparisons.
         root = optional("CHOMP_STUDIO_MINILM") if os.getenv("CHOMP_TRIAL_DIALOGUE") == "1" else None
-        provider = cfg.get("_adaptive") or LocalDirector(cfg.get("_port", 18941), embeddings=root)
+        provider = cfg.get("_adaptive") or LocalDirector(cfg.get("_port", 18941), embeddings=root,
+            runtime_backend=cfg.get("_runtime_backend"), runtime_executable=cfg.get("_runtime_executable"))
     evolution = EvolutionConfig(profile=requirements.hardware, embeddings=optional("CHOMP_STUDIO_MINILM"),
         audio_model=optional("CHOMP_STUDIO_YAMNET"), visual_model=optional("CHOMP_STUDIO_CLIP"),
         min_ms=requirements.bounds[0], max_ms=requirements.bounds[1],
@@ -114,20 +117,35 @@ def live(store, jid, cfg, secrets, requirements, tick):
                             requirements=requirements, evolution=evo, provider=provider),
         progress=lambda s: tick("capturing", ingested_chunks=s.get("ingested_chunks", 0),
                                clock_ms=s.get("clock_ms", 0), pending=len(s.get("pending", [])),
-                               produced=len(s.get("ready", [])), feed_status=s["status"]))
-    clips = []
-    for item in result.get("ready", ()):
-        if item.get("preview"):
+                               produced=sum(bool(i.get("preview")) and i.get("visual_disposition") != "NEEDS_FRAMING"
+                                            for i in s.get("ready", ())),
+                               framing_diagnostics=len(s.get("framing_diagnostics", ())), feed_status=s["status"]))
+    clips, diagnostics = [], []
+    ready, needs_framing = result.get("ready", ()), result.get("framing_diagnostics", ())
+    for forced_diagnostic, items in ((False, ready), (True, needs_framing)):
+        for item in items:
+            if not item.get("preview"):
+                continue
             preview = safe_path(store.root, item["preview"])
             report = read(preview.with_name("manual_review.json"))
-            clips.append({**report, "start_ms": item["start_ms"], "end_ms": item["end_ms"],
-                          "window_start_ms": item["window_start_ms"], "candidate_id": item["candidate_id"],
-                          "candidate": {"start_ms": item["start_ms"], "end_ms": item["end_ms"],
-                            "ranking_method": item.get("ranking_method"), "rationale": item.get("rationale"),
-                            "transcript_excerpt": item.get("description")}})
-    manifest = {"job_id": jid, "clips": clips, "candidate_count": len(result.get("ready", ())) + len(result.get("pending", ())),
+            clip = {**report, "start_ms": item["start_ms"], "end_ms": item["end_ms"],
+                    "window_start_ms": item["window_start_ms"], "candidate_id": item["candidate_id"],
+                    "candidate": {"start_ms": item["start_ms"], "end_ms": item["end_ms"],
+                                  "ranking_method": item.get("ranking_method"), "rationale": item.get("rationale"),
+                                  "transcript_excerpt": item.get("description")}}
+            if forced_diagnostic or "NEEDS_FRAMING" in (item.get("visual_disposition"), report.get("visual_disposition")):
+                diagnostics.append({**clip, "epoch": item.get("epoch"), "clock_source": item.get("clock_source"),
+                                    "candidate_ledger": item.get("candidate_ledger"),
+                                    "source_window_retained": bool(report.get("source"))
+                                    and safe_path(store.root, report["source"]).is_file(),
+                                    "visual_disposition": "NEEDS_FRAMING"})
+            else:
+                clips.append(clip)
+    counts = {**requirements.export_summary(len(clips)), "framing_diagnostics": len(diagnostics)}
+    manifest = {"job_id": jid, "clips": clips, "framing_diagnostics": diagnostics,
+                "candidate_count": len(ready) + len(needs_framing) + len(result.get("pending", ())),
                 "duration_ms": result.get("clock_ms"), "requirements": requirements.public(),
-                "count_result": requirements.export_summary(len(clips)), "analysis_status": "partial"
+                "count_result": counts, "analysis_status": "partial"
                 if result["status"] != "ended" else "complete", "warnings": [result.get("stop_reason", "Capture finished")]}
     path = store.folder(jid) / "live-review.json"
     write_json(path, manifest)
@@ -139,9 +157,27 @@ def main(root, jid):
     cfg = read(store.folder(jid) / "request.json")
     secrets = json.load(sys.stdin)
 
-    def tick(stage, **details):
+    last_acquisition = None
+
+    def tick(stage, *, _force_progress=False, **details):
+        nonlocal last_acquisition
+        # Cancellation remains checked even for progress snapshots that will
+        # not be persisted. The acquisition receipt and validation are separate.
         if (store.folder(jid) / "stop").exists():
             raise InterruptedError("Cancelled")
+        if stage == "acquiring_media" and details.get("bytes_received") is not None:
+            now = monotonic()
+            received, total = details["bytes_received"], details.get("bytes_total")
+            if last_acquisition is not None:
+                previous_at, previous_received, previous_total = last_acquisition
+                if (not _force_progress and received >= previous_received and total == previous_total
+                        and (total is None or received < total) and now-previous_at < .5):
+                    # Studio polls every 900ms; a transport callback burst
+                    # would otherwise write an invisible atomic state update.
+                    return
+            last_acquisition = now, received, total
+        else:
+            last_acquisition = None
         store.update(jid, stage=stage, progress={k: v for k, v in details.items() if v is not None})
 
     try:

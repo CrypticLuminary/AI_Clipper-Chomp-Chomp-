@@ -29,7 +29,10 @@ class Element {
   closest(){return this.parent??=new Element("details");}
   querySelectorAll(tag){return this.children.flatMap(c=>typeof c==="string"?[]:
     [...(c.tag===tag?[c]:[]),...c.querySelectorAll(tag)]);}
-  querySelector(tag){return this.querySelectorAll(tag)[0];}
+  querySelector(tag){
+    const value=tag.match(/^\[value="([^"]+)"\]$/)?.[1];
+    return value===undefined ? this.querySelectorAll(tag)[0] : this.children.find(c=>c.value===value);
+  }
   scrollIntoView(){this.seen=true;}
   pause(){this.paused=true;}
   load(){this.readyState=1;this.onloadedmetadata?.();}
@@ -61,12 +64,18 @@ const FileReader=class{readAsDataURL(f){this.result="data:application/pdf;base64
 let submitted=null;
 let correction=null;
 let visibleJob=data.job;
+let visibleResults=data.results;
 const endpoint="/api/jobs/"+data.job.id;
 const fetch=async (url,{body}={})=>{
   let result;
   if(url==="/api/session") result={token:"test",capabilities:{original_picker:true,copy_budget:3000000000},presets:{}};
   else if(url==="/api/jobs" && !body) result={jobs:data.history};
   else if(url==="/api/choose-recording") result={recording:data.recording};
+  else if(url==="/api/source") {
+    assert.match(JSON.parse(body).source,/drive\.google\.com/);
+    result={source:{platform:"google_drive", canonical_url:JSON.parse(body).source,live_status:"completed"},
+      media_availability:"attached_media_possible",embed:null};
+  }
   else if(url==="/api/campaign-documents") {
     assert.deepEqual(JSON.parse(body).documents.map(d=>d.name),data.brief.documents);
     result=data.brief;
@@ -74,7 +83,7 @@ const fetch=async (url,{body}={})=>{
   else if(url==="/api/requirements") result={};
   else if(url==="/api/jobs" && body) {submitted=JSON.parse(body);result=data.job;}
   else if(url===endpoint)result=visibleJob;
-  else if(url===endpoint+"/clips")result=data.results;
+  else if(url===endpoint+"/clips")result=visibleResults;
   else if(url===endpoint+"/clips/1/revise"){correction=JSON.parse(body);result={id:"revision"};}
   else throw new Error("Unexpected request "+url);
   return {ok:true,json:async()=>result};
@@ -115,6 +124,41 @@ eval(source);
   assert.equal(ui("layout").value,"shorts");
   assert.equal(ui("resolution").value,"720");
   assert.equal(ui("campaign-confirmations").hidden,true);
+  const baseline=submitted;
+  ui("campaign-profile").value=JSON.stringify(data.alternatives.profile);
+  await ui("campaign-profile").fire("input");
+  assert.equal(ui("campaign-source-picker").hidden,false);
+  assert.equal(ui("source-confirmed").disabled,true);
+  const [first,second]=data.alternatives.profile.sources;
+  ui("campaign-source").value=second.url;
+  await ui("campaign-source").fire("change");
+  assert.equal(ui("source-url").value,second.url);
+  assert(!ui("source-confirmed").checked && !ui("permission").checked);
+  ui("campaign-reviewed").checked=true;
+  ui("source-confirmed").checked=true;
+  ui("permission").checked=true;
+  ui("campaign-profile").value=JSON.stringify(data.alternatives.profile,null,2);
+  await ui("campaign-profile").fire("input");
+  assert(!ui("campaign-reviewed").checked && !ui("source-confirmed").checked && !ui("permission").checked);
+  ui("campaign-reviewed").checked=true;
+  ui("source-confirmed").checked=true;
+  ui("permission").checked=true;
+  await ui("job-form").fire("submit");
+  assert.equal(submitted.campaign.sources.find(r=>r.url===second.url).rights_state,"confirmed");
+  assert.equal(submitted.campaign.sources.find(r=>r.url===first.url).rights_state,"unknown");
+  ui("campaign-source").value=first.url;
+  await ui("campaign-source").fire("change");
+  assert(!ui("source-confirmed").checked && !ui("permission").checked);
+  await ui("detach-campaign").fire("click");
+  submitted=baseline;
+  ui("source-url").value="https://drive.google.com/file/d/abcdef1234567890/view";
+  await ui("source-url").fire("input");
+  await ui("inspect-button").fire("click");
+  assert(ui("source-info").querySelectorAll("a").some(a=>a.textContent==="Open in Google Drive"));
+  assert(ui("source-info").querySelectorAll("p").some(p=>p.textContent.includes("Restricted")));
+  ui("source-url").value="";
+  await ui("source-url").fire("input");
+  assert(ui("source-info").hidden);
   ui("find-job").value="nonexistent";
   await ui("find-job").fire("input");assert(!ui("history-empty").hidden);
   ui("find-job").value=data.recording.name;
@@ -125,14 +169,23 @@ eval(source);
     progress:{transcript_completed_ms:480000,transcript_total_ms:1034495}};
   await job.fire("click");
   assert.equal(ui("status").children[1].textContent,"00:08:00 of 00:17:14 transcribed");
+  assert.equal(ui("progress-panel").hidden,false);
+  assert.equal(Number(ui("stage-progress").value),480000);
+  assert.equal(Number(ui("stage-progress").max),1034495);
   visibleJob={...visibleJob,stage:"running_story_editor",
     progress:{model:"4b",scene_number:7,scenes_total:12,scenes_reviewed:1}};
   await job.fire("click");
   assert.equal(ui("status").children[0].textContent,"Running story editor");
   assert.match(ui("status").children[1].textContent,/Qwen 4B.*Timeline scene 7 of 12.*1 of 12 scenes reviewed/);
+  assert.equal(Number(ui("stage-progress").value),1);
+  assert.equal(Number(ui("stage-progress").max),12);
   visibleJob=data.job;
   await job.fire("click");
   assert(ui("results").seen,ui("result-note").textContent);
+  assert.match(ui("result-note").textContent,/^5 clips ready for review/);
+  assert(ui("progress-panel").hidden);
+  assert.equal(ui("metric-ready").textContent,"5");
+  assert.equal(ui("metric-diagnostic").textContent,"0");
   assert.equal(ui("status").children[2].textContent,"00:02:30 elapsed");
   assert.equal(ui("clip-list").children.length,5);
   for (const key of ["timing","creator","pending","all"]){
@@ -188,5 +241,45 @@ eval(source);
   note.value="Check speaker change";await note.fire("input");
   ui("clip-sort").value="time";await ui("clip-sort").fire("change");
   assert(ui("clip-list").querySelectorAll("textarea").some(c=>c.value==="Check speaker change"));
+  const rows=data.results.clips;
+  visibleResults={clips:[
+    {...rows[0],visual_disposition:"NEEDS_FRAMING"},
+    {...rows[1],has_video:false,captions:false},
+    {...rows[2],revision:"revised"},
+    ...rows.slice(3)
+  ],count_result:{mode:"EXACT",framing_diagnostics:1,produced:4,shortfall:1,explanation:"Insufficient qualifying cuts."}};
+  await job.fire("click");
+  assert.match(ui("result-note").textContent,/^3 exact-count drafts ready for review/);
+  assert.match(ui("result-note").textContent,/1 framing diagnostic/);
+  assert.match(ui("result-note").textContent,/1 clip without a preview/);
+  assert.equal(ui("metric-ready").textContent,"3");
+  assert.equal(ui("metric-diagnostic").textContent,"1");
+  assert.equal(ui("metric-missing").textContent,"1");
+  for (const key of ["diagnostic","missing","all"]) {
+    ui("clip-filter").value=key; await ui("clip-filter").fire("change");
+    assert.equal(ui("clip-list").children.length,key==="all"?5:1,key);
+  }
+  assert.match(ui("result-note").textContent,/Original run: Shortfall 1\./);
+  assert.equal(ui("clip-list").children.length,5);
+  assert.equal(ui("download-all").hidden,false);
+  assert(ui("clip-list").children[0].querySelectorAll("button").some(b=>b.textContent==="Trim and reframe"));
+  assert(ui("clip-list").children[0].querySelectorAll("a").some(a=>a.textContent==="Download MP4"));
+  for (const i of [0,1]) {
+    const buttons=ui("clip-list").children[i].querySelectorAll("button").map(b=>b.textContent);
+    assert(!buttons.includes("Approve"));
+    assert(buttons.includes("Revisit") && buttons.includes("Reject"));
+  }
+  assert(ui("clip-list").children[2].querySelectorAll("button").some(b=>b.textContent==="Approve"));
+
+  visibleResults={clips:[{...rows[0],revision:"fixed"}],count_result:{mode:"EXACT",framing_diagnostics:1,produced:0}};
+  await job.fire("click");
+  assert.match(ui("result-note").textContent,/^1 exact-count draft[s]? ready for review/);
+  assert.match(ui("result-note").textContent,/Original run recorded 1 framing diagnostic/);
+
+  visibleResults={clips:[],count_result:{mode:"EXACT",framing_diagnostics:2,produced:0,shortfall:5,explanation:"Insufficient qualifying cuts."}};
+  await job.fire("click");
+  assert.match(ui("result-note").textContent,/No candidates met the requirements/);
+  assert.match(ui("result-note").textContent,/Original run recorded 2 framing diagnostics/);
+  assert.equal(ui("download-all").hidden,true);
   console.log(JSON.stringify({submitted,screen:ui("decision-count").textContent}));
 })().catch(err=>{console.error(err);process.exitCode=1;});

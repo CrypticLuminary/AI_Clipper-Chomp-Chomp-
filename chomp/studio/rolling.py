@@ -68,9 +68,16 @@ def source_row(row, offset, release):
     return {**row,"candidate":candidate,"window_start_ms":offset,"source_released":release,"boundary":boundary}
 
 
+def _is_framing_diagnostic(row):
+    return row.get("visual_disposition") == "NEEDS_FRAMING"
+
+
 def select(rows, req):
     options = {}
     for row in rows:
+        # A framing diagnostic is evidence, not a draft that can fill a slot.
+        if _is_framing_diagnostic(row):
+            continue
         c = row["candidate"]
         # Keep the candidate anchor in section coordinates for the re-edit API.
         at = c["anchor_ms"]+row["window_start_ms"]
@@ -102,10 +109,13 @@ def run(store,jid,cfg,req,evolution,provider,tick):
 
     def checkpoint(partial):
         selected = select(rows,req)
+        diagnostics = [row for row in rows if _is_framing_diagnostic(row)]
         result = dict(job_id=jid,duration_ms=duration,clips=selected,sections=reports,
-                      candidate_count=count,requirements=req.public(),warnings=warnings,
+                      framing_diagnostics=diagnostics,candidate_count=count,
+                      requirements=req.public(),warnings=warnings,
                       analysis_status="partial" if partial else "complete",analysis_warnings=warnings,
-                      count_result={**req.export_summary(len(selected)),"model_calls":used_calls,"switches":switches,"editor_model":model,
+                      count_result={**req.export_summary(len(selected)),"framing_diagnostics":len(diagnostics),
+                                    "model_calls":used_calls,"switches":switches,"editor_model":model,
                                     "scenes_seen":scenes_seen,"scenes_total":scenes_total})
         write_json(path,result)
         store.update(jid,produced=len(selected))

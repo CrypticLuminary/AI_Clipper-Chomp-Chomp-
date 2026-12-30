@@ -17,7 +17,7 @@ FIELDS = {
     "duration": ("video.duration_ms", "between"), "aspect": ("video.aspect_ratio", "eq"),
     "resolution": ("video.resolution", "gte"), "captions": ("captions.required", "eq"),
     "layout": ("video.layout", "eq"), "hashtags": ("post.hashtags", "contains_all"),
-    "mentions": ("post.mentions", "contains_all"), "ai": ("ai.auto_editing", "forbidden"),
+    "mentions": ("post.mentions", "contains_all"), "post_caption": ("post.required_caption", "eq"), "ai": ("ai.auto_editing", "forbidden"),
     "effects": ("audio.effects", "forbidden"), "count": ("delivery.clip_count", "eq"),
 }
 
@@ -35,6 +35,15 @@ def draft(result, url=None):
     data["unresolved_questions"].extend(result.get("review",[]))
     data["unresolved_questions"].extend("Resolve conflicting " + k for k in result["conflicts"])
     details = {v["field"]:v for v in result["settings"]}
+    if "sources" in details:
+        entry = details["sources"]
+        for source_url in entry["value"]:
+            desc = resolve(source_url)
+            evidence = [dict(url=url,locator=part.get("locator"),excerpt=part["evidence"],retrieved_at=now,
+                             authority="discovery_only" if url else "user_supplied",sha256=part.get("sha256",digest))
+                        for part in entry["source_options"] if part["value"] == source_url]
+            data["sources"].append(dict(platform=desc.platform,media_id=desc.source_id,url=desc.canonical_url,
+                channel_id=None,event_date=None,timezone=None,rights_state="unknown",intervals=[],evidence=evidence))
     if "source" in details:
         desc = resolve(details["source"]["value"])
         intervals = []
@@ -48,15 +57,15 @@ def draft(result, url=None):
             channel_id=None,event_date=None,timezone=None,rights_state="unknown",intervals=intervals,evidence=evidence)]
     for i, item in enumerate(result["settings"]):
         field, value = item["field"], item["value"]
-        if field in {"source","range"}:
+        if field in {"source","sources","range"}:
             continue
         target, op = FIELDS[field]
         if field == "duration":
             value = [t*1000 for t in value]
         evidence_items = item.get("evidence_items", [item])
         data["rules"].append(dict(id=f"rule-{i+1}",target=target,operator=op,value=value,
-            severity="hard",stages=["publish"] if field in {"hashtags","mentions"} else ["import","qa"],
-            verification="mixed",scope={},state="proposed",evidence=[dict(url=url,locator=part.get("locator"),
+            severity="hard",stages=["publish"] if field in {"hashtags","mentions","post_caption"} else ["import","qa"],
+            verification="human" if field=="post_caption" else "mixed",scope={},state="proposed",evidence=[dict(url=url,locator=part.get("locator"),
                 excerpt=part["evidence"],retrieved_at=now,authority="discovery_only" if url else "user_supplied",
                 sha256=part.get("sha256", digest)) for part in evidence_items]))
     return data
@@ -155,6 +164,8 @@ def verify_export(root, row, video):
         raise ValueError("Campaign title or CTA differs from the render plan.")
     if row.get("cast_card") != plan.get("cast_card"):
         raise ValueError("Campaign cast evidence differs from the render plan.")
+    if plan.get("title_resolution") is not None and row.get("title_resolution")!=plan["title_resolution"]:
+        raise ValueError("Campaign title resolution differs from the render plan.")
     if hashes.get("captions_srt") and not row.get("_srt"):
         raise ValueError("Missing campaign subtitles.")
     if row.get("_srt") and digest_file(row["_srt"])!=hashes.get("captions_srt"):
@@ -162,13 +173,54 @@ def verify_export(root, row, video):
     row["_source_id"]=plan["source_id"]
 
 
+def campaign_readiness(profile, row):
+    """Campaign metadata gate, separate from technical draft acceptance.
+
+    Even a draft with no detected blockers needs human compliance review.
+    No local review decision is publication authorization.
+    """
+    if not profile:
+        return None
+    rules = {r["target"]:r["value"] for r in profile.get("rules",[])
+             if r.get("state") in ("proposed","confirmed") and r.get("operator")=="eq"
+             and not r.get("scope") and not r.get("when")}
+    blockers = []
+    title = row.get("onscreen_title") or ""
+    if rules.get("text.onscreen_title") is True and not title:
+        blockers.append({"code":"required_title_missing","message":"Required opening title is missing"})
+    creator_first = rules.get("text.creator_first") is True
+    if creator_first or profile.get("campaign",{}).get("creators"):
+        card = row.get("cast_card") or {}
+        name = card.get("name")
+        frames = card.get("frames_ms")
+        verified = bool(isinstance(name,str) and name.strip() and
+                        isinstance(card.get("handle"),str) and card["handle"].strip() and
+                        isinstance(frames,(list,tuple)) and all(type(t) is int and t>=0 for t in frames) and
+                        len(set(frames))>=2)
+        if not verified:
+            blockers.append({"code":"creator_unverified","message":"Creator name and handle are not verified"})
+        elif creator_first and not re.match(re.escape(name)+r"(?!\w)",title,re.I):
+            blockers.append({"code":"creator_first_title_missing","message":"Title does not begin with the verified creator name"})
+    return {"state":"blocked" if blockers else "manual_review_required",
+            "campaign_ready":False, "blocking_reasons":blockers}
+
+
 def bundle(archive, cfg, rows, assets):
     profile = cfg["campaign"]
     post = {"status":"human_review_required"}
+    exact_captions = set()
     for rule in profile["rules"]:
+        if (rule["target"]=="post.required_caption" and rule["operator"]=="eq"
+                and rule["state"] in ("proposed","confirmed") and not rule.get("when") and not rule["scope"]
+                and isinstance(rule["value"],str) and rule["value"].strip()):
+            exact_captions.add(rule["value"])
         if (rule["target"] in ("post.hashtags","post.mentions") and rule["operator"]=="contains_all"
                 and rule["state"] in ("proposed","confirmed") and not rule.get("when") and not rule["scope"]):
             post[rule["target"].split(".")[1]] = rule["value"]
+    if len(exact_captions)==1:
+        post["required_caption"] = next(iter(exact_captions))
+    elif len(exact_captions)>1:
+        post["caption_review"] = "conflicting_exact_caption"
     by_index = {row["index"]:row for row in rows}
     for i,path in assets:
         row = by_index[i]
@@ -189,8 +241,9 @@ def bundle(archive, cfg, rows, assets):
         tags = list(post.get("mentions",[]))
         if card and card.get("handle") not in tags:
             tags.append(card["handle"])
-        copy = " ".join(filter(None,[row.get("onscreen_title"), row.get("closing_cta"),
-                                    *tags, *post.get("hashtags",[])]))
+        copy = (" ".join(filter(None,[row.get("onscreen_title"), row.get("closing_cta"),
+                                      *tags, *post.get("hashtags",[])])) if not exact_captions
+                else post.get("required_caption"))
         if card and row.get("window_start_ms"):
             card = dict(card,frames_ms=[at+row["window_start_ms"] for at in card["frames_ms"]])
         save("post",dict(post,title=row.get("title"),onscreen_title=row.get("onscreen_title"),
@@ -230,6 +283,8 @@ def bundle(archive, cfg, rows, assets):
         if restrictions:
             checks["episode_eligibility"] = "verify_current_episode"
         save("compliance_report",dict(submittable=False,checks=checks,warnings=row["warnings"],
+              campaign_readiness=campaign_readiness(profile,row),
+              title_resolution=row.get("title_resolution"),
               source_review=restrictions,video_review=row.get("video_review"),
               overlay_check=row.get("overlay_check"),
               checklist=["Watch the whole cut","Check source rights and AI permission","Verify branding, captions and audio",

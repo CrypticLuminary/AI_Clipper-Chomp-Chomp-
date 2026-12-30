@@ -180,8 +180,10 @@ def test_review_controls_and_campaign(tmp_path):
                video_review=dict(checks={"captions":"on" if i==5 else "check timing",
                  "creator":"matched" if i==1 else "verify name"},notes=[],
                  timing=dict(flagged=1,count=1,at_ms=300))) for i in range(1,6)]
+    alternatives=extract_documents([("sources.txt",b"Approved recordings:\nhttps://www.youtube.com/watch?v=abcdefghijk\nhttps://www.youtube.com/watch?v=zyxwvutsrqp\n")])
+    assert len(alternatives["profile"]["sources"])==2
     payload=dict(job=job,history=[job],recording={"name":job["label"],"key":"selected","bytes":18_000_000_000},
-                 results={"clips":rows},brief=brief)
+                 results={"clips":rows},brief=brief,alternatives=alternatives)
     p=subprocess.run(["node","tests/studio_workflow.cjs"],input=json.dumps(payload).encode(),
                      cwd=Path(__file__).parents[1],timeout=20,capture_output=True)
     assert p.returncode==0,p.stderr.decode(errors="replace")

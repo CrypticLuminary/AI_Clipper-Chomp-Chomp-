@@ -10,7 +10,7 @@ import socket
 from time import monotonic, time
 from urllib.parse import urlencode, urljoin, urlsplit
 
-from .source import BridgeError
+from .source import BridgeError, DRIVE_HOSTS, DRIVE_LOCAL_FALLBACK
 
 
 PLATFORM_DOMAINS = ("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com", "ytimg.com",
@@ -89,8 +89,13 @@ def _request_path(p):
 @contextmanager
 def open_media(url: str, *, timeout: float, native: bool = False):
     """Validate each hop and keep TLS verification on the original hostname."""
+    drive = not native and media_target(url)[1] in DRIVE_HOSTS
     for _ in range(5):
         p, host = media_target(url, native=native)
+        if drive and host not in DRIVE_HOSTS:
+            if host == "accounts.google.com":
+                raise BridgeError("media_unavailable", DRIVE_LOCAL_FALLBACK)
+            raise BridgeError("unsafe_media_url", "The Drive download redirected outside the supported download origins.")
         con = PinnedHTTPS(host, public_addresses(host), timeout)
         try:
             con.request("GET", _request_path(p), headers={"Accept-Encoding": "identity", "User-Agent": "Chomp-Chomp/StreamBridge"})
@@ -102,6 +107,8 @@ def open_media(url: str, *, timeout: float, native: bool = False):
                 url = urljoin(url, location)
                 continue
             if response.status != 200:
+                if drive and response.status in {401, 403, 404, 410}:
+                    raise BridgeError("media_unavailable", DRIVE_LOCAL_FALLBACK, http_status=response.status)
                 raise http_error(response.status, {k.lower(): v for k, v in response.getheaders()}, "media")
             if response.getheader("Content-Encoding", "identity").lower() != "identity":
                 raise BridgeError("media_unavailable", "The media response used an unsupported content encoding.")

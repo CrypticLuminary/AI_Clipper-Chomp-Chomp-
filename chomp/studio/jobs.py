@@ -249,6 +249,10 @@ class Store:
             sample = read(check_file) if preview_hash and check_file.is_file() else None
             current_feedback = next((f for f in reversed(read(feedback)) if f.get("preview_sha256") == preview_hash),
                                     None) if feedback.is_file() else None
+            # Older Studio versions could approve framing diagnostics.
+            if (row.get("visual_disposition") == "NEEDS_FRAMING"
+                    and (current_feedback or {}).get("decision") == "approve"):
+                current_feedback = None
             output.append({"index": idx, "captions": row.get("caption_timing") != "disabled" and bool(row.get("caption_cues")), "source_released":raw.get("source_released",False), "candidate_id": raw.get("candidate_id"),
                 "start_ms": start, "end_ms": end, "media_duration_ms": row.get("media_duration_ms"),
                 "overlay_check": sample if sample and sample.get("sha256")==preview_hash else None,
@@ -257,6 +261,7 @@ class Store:
                 "has_caption_edits":row.get("has_caption_edits",row.get("caption_timing")=="editor_supplied"),
                 "dialogue_only":bool((manifest.get("requirements") or {}).get("dialogue_only")),
                 "onscreen_title":row.get("onscreen_title"), "closing_cta":row.get("closing_cta",""),
+                "title_resolution":row.get("title_resolution"),
                 "title": row.get("title"), "description": (row if latest else item).get("transcript_excerpt"),
                 "beats": raw.get("boundary", {}).get("citations", []) if original_window and item.get("ranking_method") == "batch_story" else [],
                 "reason": (latest or {}).get("review_reason") or (item.get("rationale") if original_window else None), "ranking_method": item.get("ranking_method"),
@@ -302,6 +307,8 @@ class Store:
         if decision not in {"approve", "reject", "uncertain"} or not isinstance(note, str) or len(note) > 1000:
             raise ValueError("Choose approve, reject or uncertain and an optional note up to 1000 characters")
         if decision == "approve":
+            if clip.get("visual_disposition") == "NEEDS_FRAMING":
+                raise ValueError("Reframe the diagnostic clip before approval")
             verified_preview(self.root, clip)
         folder = self.folder(job)
         path = folder / f"feedback-{index}.json"

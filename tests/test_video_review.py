@@ -38,15 +38,28 @@ def test_check_actual_edited_rows_and_distinguish_seen_from_rendered(tmp_path):
     annotate([a,b],profile,{})
     assert a["video_review"]["checks"]["title"]=="rendered"
     assert a["video_review"]["checks"]["creator"]=="verify name"
-    assert b["video_review"]["checks"]["creator"]=="matched"
+    # Naming Alex in the title is not itself proof of creator identity.
+    assert b["video_review"]["checks"]["creator"]=="verify name"
+    assert b["campaign_readiness"]["state"]=="blocked"
     assert b["video_review"]["checks"]["title"]=="seen"
     assert b["video_review"]["checks"]["cta"]=="check text"
-    assert set(b["video_review"]["notes"])=={"Repeated closing line","Repeated title","Overlaps another cut"}
+    blocker = "Campaign blocked: Creator name and handle are not verified"
+    assert set(b["video_review"]["notes"])=={
+        "Repeated closing line","Repeated title","Overlaps another cut",blocker}
     assert receipt(tmp_path,"hash",b)!=receipt(tmp_path,"other",b)
     revised=deepcopy(b)
     revised.update(onscreen_title="New title",closing_cta="Other ending",start_ms=16000,end_ms=27000)
     assert receipt(tmp_path,"hash",b)!=receipt(tmp_path,"hash",revised)
     annotate([a,revised],profile,{})
+    assert revised["video_review"]["notes"]==[blocker]
+    revised.update(cast_card={"name":"Alex","handle":"@alex","frames_ms":[16000,17000]})
+    annotate([a,revised],profile,{})
+    assert revised["video_review"]["checks"]["creator"]=="verify name"
+    assert revised["campaign_readiness"]["blocking_reasons"][0]["code"]=="creator_first_title_missing"
+    revised["onscreen_title"]="Alex tries another approach"
+    annotate([a,revised],profile,{})
+    assert revised["video_review"]["checks"]["creator"]=="matched"
+    assert revised["campaign_readiness"]["state"]=="manual_review_required"
     assert not revised["video_review"]["notes"]
 
 

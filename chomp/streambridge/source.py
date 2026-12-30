@@ -52,6 +52,10 @@ class Source:
                        authorization_status=self.authorization_status).public()
 
 
+DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,128}\Z", re.ASCII)
+DRIVE_HOSTS = {"drive.google.com", "drive.usercontent.google.com"}
+DRIVE_LOCAL_FALLBACK = ("Use a single downloadable, publicly shared Drive recording. For private or restricted files, "
+                        "download the authorized original yourself and select it as a local recording; do not change sharing permissions.")
 YT_ID = re.compile(r"[A-Za-z0-9_-]{11}\Z", re.ASCII)
 TW_ID = re.compile(r"[0-9]{1,24}\Z", re.ASCII)
 CLIP_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
@@ -69,7 +73,7 @@ def looks_remote(value: str) -> bool:
 
 
 def _bad_url():
-    return BridgeError("invalid_source", "Use a supported Twitch or YouTube URL, or a local recording path.")
+    return BridgeError("invalid_source", "Use a supported Twitch, YouTube or single-file Google Drive URL, or a local recording path.")
 
 
 def resolve(value: str | Path, *, kind: str = "source") -> Source:
@@ -93,6 +97,26 @@ def resolve(value: str | Path, *, kind: str = "source") -> Source:
     except ValueError:
         raise _bad_url() from None
     parts = p.path.strip("/").split("/")
+    if host in DRIVE_HOSTS or host == "docs.google.com":
+        if p.scheme != "https" or p.fragment or kind == "creator_live_feed":
+            raise BridgeError("invalid_source", DRIVE_LOCAL_FALLBACK)
+        if host == "docs.google.com":
+            raise BridgeError("invalid_source", "Google Docs is not a recording. Export an authorized brief to PDF/text.")
+        path_match = re.fullmatch(r"/file/d/([A-Za-z0-9_-]{10,128})(?:/view)?/?", p.path) if host == "drive.google.com" else None
+        query_route = (host == "drive.google.com" and p.path in {"/open", "/uc"} or
+                       host == "drive.usercontent.google.com" and p.path == "/download")
+        try:
+            params = parse_qs(p.query, keep_blank_values=True, max_num_fields=20)
+        except ValueError:
+            raise BridgeError("invalid_source", DRIVE_LOCAL_FALLBACK) from None
+        identifier = path_match[1] if path_match else (params.get("id", [""])[0] if query_route else "")
+        allowed = {"usp"} if path_match else {"id", "export", "usp"}
+        if (not DRIVE_ID.fullmatch(identifier) or set(params) - allowed or
+                any(len(v) != 1 for v in params.values()) or params.get("export", ["download"]) != ["download"]):
+            raise BridgeError("invalid_source", DRIVE_LOCAL_FALLBACK)
+        return Source("google_drive", identifier, "recording", f"https://drive.google.com/file/d/{identifier}/view",
+                      metadata_status="unavailable", live_status="completed",
+                      media_methods=("google_drive_public", "creator_file"), restrictions=(DRIVE_LOCAL_FALLBACK,))
     if host in YT_HOSTS:
         try:
             params = parse_qs(p.query, keep_blank_values=True, max_num_fields=100)

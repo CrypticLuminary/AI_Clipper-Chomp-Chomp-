@@ -15,7 +15,7 @@ from ..artifacts import artifact_key, artifact_lock, digest_file, source_identit
 from ..media import duration_on_source_clock, exec_checked, probe
 from .network import media_target, open_media
 from .platforms import Twitch, inspect
-from .source import BridgeError, Source, resolve
+from .source import BridgeError, DRIVE_LOCAL_FALLBACK, Source, resolve
 
 
 JOB = re.compile(r"[0-9a-f]{32}\Z")
@@ -243,9 +243,12 @@ def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
         raise BridgeError("media_unavailable", "Attach a creator original or authorized HTTPS media. For live capture, use chomp live start.")
     if source.platform == "local" and (media_file or media_url or twitch_download):
         raise BridgeError("invalid_acquisition", "The local source already identifies its recording.")
+    drive = source.platform == "google_drive" and media_file is None and (not media_url or media_url == value)
     method = ("youtube_download" if youtube_download else "twitch_clip_download" if twitch_download else "creator_file" if media_file else
-              "creator_https" if media_url or source.platform == "creator" else "local_file")
-    url = media_url or (value if source.platform == "creator" else None)
+              "google_drive_public" if drive else "creator_https" if media_url or source.platform == "creator" else "local_file")
+    # Credential-free public download: no login, confirmation-page scraping, resource keys or cookie import.
+    url = (f"https://drive.usercontent.google.com/download?id={source.source_id}&export=download"
+           if drive else media_url or (value if source.platform == "creator" else None))
     if url:
         media_target(url)
     if twitch_download and (source.platform != "twitch" or source.source_type != "clip"):
@@ -284,7 +287,8 @@ def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
             with artifact_lock(jobs.root / "locks" / f"{key}.lock", timeout=5):
                 jobs.check_cancel(state["job_id"])
                 result = None
-                if receipt.is_file():
+                # A Drive file ID is mutable: reuse only when the caller pins its actual content digest.
+                if receipt.is_file() and (not drive or expected_sha256):
                     try:
                         saved = json.loads(receipt.read_text(encoding="utf-8"))
                         path = _cache_file(jobs.root, saved["sha256"])
@@ -307,8 +311,13 @@ def acquire(value: str, root: Path, *, rights_ref: str, confirmed: bool,
                             from .youtube import download
                             actual = download(source, pending, limits, expected_sha256, notify, cancel, youtube_quality)
                         else:
-                            actual, _ = transfer(url, pending, limits, native=twitch_download, expected=expected_sha256,
-                                                 progress=notify, cancel=cancel, opener=opener)
+                            try:
+                                actual, _ = transfer(url, pending, limits, native=twitch_download, expected=expected_sha256,
+                                                     progress=notify, cancel=cancel, opener=opener)
+                            except BridgeError as exc:
+                                if drive and exc.code == "media_unavailable":
+                                    raise BridgeError(exc.code, DRIVE_LOCAL_FALLBACK, http_status=exc.http_status) from None
+                                raise
                         data = verify_local(pending, remote=True)
                         jobs.check_cancel(state["job_id"])
                         path = _cache_file(jobs.root, actual)
